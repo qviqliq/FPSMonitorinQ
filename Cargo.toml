@@ -1,6 +1,6 @@
 [package]
 name = "fps-monitor"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Clear, easy-to-read FPS and hardware overlay for Windows games"
 
