@@ -2,6 +2,8 @@
 
 #![windows_subsystem = "windows"]
 
+mod access;
+mod controls;
 mod counters;
 mod cpu_temp;
 mod demo;
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::*;
@@ -171,6 +174,8 @@ fn message(text: &str, icon: MESSAGEBOX_STYLE) {
 fn run() -> Result<()> {
     let args = Args::parse(std::env::args().skip(1));
     unsafe {
+        // Нужно диктору: иначе Windows спрашивала бы об окне из чужого потока.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 

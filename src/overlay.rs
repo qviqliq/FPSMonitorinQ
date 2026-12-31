@@ -28,14 +28,17 @@ pub struct View {
 const WIDTH: f32 = 292.0;
 const PAD: f32 = 14.0;
 const RADIUS: f32 = 12.0;
+/// Бледнее этого фон уже не спасает серый текст на белой сцене.
+const READABLE: f32 = 0.85;
 const INNER: f32 = WIDTH - 2.0 * PAD;
 const ROW: f32 = 21.0;
 
-fn level_color(level: Level) -> u32 {
+/// Оценка различается и формой: зелёный с красным видят не все.
+fn badge(p: &Painter, x: f32, y: f32, level: Level) -> Result<()> {
     match level {
-        Level::Good => GOOD,
-        Level::Warning => WARNING,
-        Level::Critical => CRITICAL,
+        Level::Good => p.dot(x, y, GOOD),
+        Level::Warning => p.triangle(x, y, WARNING),
+        Level::Critical => p.mark(rect(x, y, 9.0, 9.0), 1.0, CRITICAL, 1.0),
     }
 }
 
@@ -126,6 +129,7 @@ impl Overlay {
         let (width, height) = self.0.rehearse(|p| if view.compact { line(p, view) } else { panel(p, view) })?;
         let scale = scale.min(limit.0 as f32 / width).min(limit.1 as f32 / height);
         self.0.draw(width, height, scale, |p| {
+            p.set_halo(view.opacity < READABLE);
             // Стоим вплотную к краям экрана, поэтому скругления там уводим за край: иначе в
             // самом углу осталась бы щель.
             let x = if view.corner.at_right() { 0.0 } else { -RADIUS };
@@ -164,7 +168,7 @@ fn line(p: &Painter, view: &View) -> Result<(f32, f32)> {
                 x += 10.0;
             }
             if view.show.has(Item::Verdict) {
-                p.dot(x, 15.5, level_color(verdict(f).0))?;
+                badge(p, x, 15.5, verdict(f).0)?;
                 x += 18.0;
             }
             if view.show.has(Item::Fps) {
@@ -275,7 +279,7 @@ fn header(p: &Painter, view: &View, y: f32) -> Result<f32> {
     if let Some((level, word)) = word {
         let w = p.measure(word, Font::Strong)?;
         p.text(word, Font::Strong, Align::Right, rect(PAD, y, INNER, 18.0), INK)?;
-        p.dot(PAD + INNER - w - 15.0, y + 4.5, level_color(level))?;
+        badge(p, PAD + INNER - w - 15.0, y + 4.5, level)?;
         width -= w + 27.0;
     }
     p.text(&left.join("  ·  "), Font::Small, Align::Left, rect(PAD, y, width, 18.0), INK_DIM)?;
@@ -323,13 +327,18 @@ fn numbers(p: &Painter, view: &View, f: &FrameStats, y: f32) -> Result<f32> {
 /// Время кадра: ровная линия — плавно, зубцы — рывки.
 fn graph(p: &Painter, f: &FrameStats, y: f32) -> Result<f32> {
     let peak = f.graph.iter().copied().fold(0.0, f32::max);
-    p.text(&format!("Плавность за {GRAPH_SECONDS} с"), Font::Small, Align::Left, rect(PAD, y, INNER, 18.0), INK_DIM)?;
-    p.text(&format!("худший кадр {} мс", decimal(peak)), Font::Small, Align::Right, rect(PAD, y, INNER, 18.0), INK_DIM)?;
+    let title = format!("Кадры за {GRAPH_SECONDS} с");
+    let left = p.measure(&title, Font::Small)? + 8.0;
+    p.text(&title, Font::Small, Align::Left, rect(PAD, y, INNER, 18.0), INK_DIM)?;
+    let about = format!("обычно {}, худший {} мс", decimal(f.frame_ms), decimal(peak));
+    p.text(&about, Font::Small, Align::Right, rect(PAD + left, y, INNER - left, 18.0), INK_DIM)?;
 
     let (top, height) = (y + 23.0, 36.0);
     p.fill(rect(PAD, top + height, INNER, 1.0), 0.0, INK, 0.14)?;
     // Запас сверху, чтобы мелкий шум ровной игры не выглядел пилой.
     let limit = (f.frame_ms * 2.5).max(peak);
+    // Обычное время кадра: по нему видно, во сколько раз выше поднялся рывок.
+    p.fill(rect(PAD, top + height - height * (f.frame_ms / limit), INNER, 1.0), 0.0, INK, 0.4)?;
     let step = INNER / (GRAPH_POINTS - 1) as f32;
     let left = PAD + INNER - step * f.graph.len().saturating_sub(1) as f32;
     let points: Vec<_> = f
@@ -352,7 +361,7 @@ fn meter(p: &Painter, y: f32, label: &str, value: Option<f32>, texts: &[String],
     if let Some(value) = value {
         let (x, width) = (PAD + 80.0, INNER - 80.0 - 88.0);
         let hue = if alarm { WARNING } else { ACCENT };
-        p.fill(rect(x, y + 6.0, width, 6.0), 3.0, hue, 0.25)?;
+        p.mark(rect(x, y + 6.0, width, 6.0), 3.0, hue, 0.25)?;
         let filled = width * value.clamp(0.0, 1.0);
         if filled >= 1.0 {
             p.fill(rect(x, y + 6.0, filled.max(6.0), 6.0), 3.0, hue, 1.0)?;
@@ -485,7 +494,7 @@ mod tests {
             View { show: Items::default(), ..view("x", Some(smooth.clone()), hardware()) },
             View { compact: true, show: line, ..view("x", Some(smooth.clone()), hardware()) },
             View { compact: true, show: line, corner: Corner::BottomRight, ..view("Жду игру", None, hardware()) },
-            View { compact: true, show: Items::default(), ..view("x", Some(bad), hardware()) },
+            View { compact: true, show: Items::default(), ..view("x", Some(bad.clone()), hardware()) },
             View { compact: true, show: everything(), ..view("x", Some(smooth.clone()), hardware()) },
             View { compact: true, show: line, sample: true, ..view("x", Some(smooth.clone()), hardware()) },
             View { compact: true, show: line, problem: true, hint: "Нужен запуск от администратора".into(), ..view("x", None, hardware()) },
@@ -496,14 +505,32 @@ mod tests {
             View { show: Items::of(&[Item::Hint]), ..view("x", Some(demo::stats(37.0, false)), hardware()) },
             View { problem: true, hint: "Новых кадров нет".into(), ..view("Cyberpunk 2077", None, hardware()) },
             View { show: Items::of(&[Item::CpuTemp]), ..view("x", Some(demo::stats(60.0, false)), Hardware { mem_total: 1, ..Default::default() }) },
+            // Почти прозрачный фон: читаться должно и на белом.
+            View { opacity: 0.2, ..view("Cyberpunk 2077", Some(bad.clone()), hardware()) },
+            View { opacity: 0.5, compact: true, show: line, ..view("x", Some(bad), hardware()) },
         ];
         let mut overlay = Overlay::new().unwrap();
-        let mut sheet = Sheet::new(2000, 1500);
+        let mut sheet = Sheet::new(2000, 2000);
         for v in &views {
             overlay.render(v, 1.5, (1920, 1080)).unwrap();
             sheet.add(overlay.0.pixels());
         }
         sheet.save("fps-monitor-overlay.bmp");
+    }
+
+    /// Белая сцена и самый прозрачный фон: у букв должен остаться и светлый, и тёмный цвет.
+    #[test]
+    fn readable_on_white_without_background() {
+        let mut overlay = Overlay::new().unwrap();
+        let mut darkest = |opacity| {
+            let v = View { opacity, ..view("Игра", Some(demo::stats(100.0, false)), hardware()) };
+            overlay.render(&v, 1.0, (4000, 4000)).unwrap();
+            // Картинка уже умножена на прозрачность, под ней белое.
+            let (pixels, ..) = overlay.0.pixels();
+            pixels.chunks(4).map(|p| p[1] as u32 + 255 - p[3] as u32).min().unwrap()
+        };
+        assert!(darkest(0.2) < 40, "обводки нет");
+        assert!(darkest(0.9) < 60);
     }
 
     /// Угол, который упирается в угол экрана, закрашен целиком, остальные как есть.

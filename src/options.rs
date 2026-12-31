@@ -12,136 +12,16 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::access::{self, News};
+use crate::controls::*;
 use crate::hotkeys::{self, Hotkey, Pressed, ACTIONS};
 use crate::paint::*;
-use crate::settings::{Corner, Group, Item, Settings, ITEMS, OPACITY, REFRESH, SIZE};
+use crate::settings::{Item, Settings, ITEMS, OPACITY, SIZE};
 use crate::stats::{Hardware, TempSensor};
 use crate::{with_app, App};
 
-const WIDTH: f32 = 800.0;
-const HEIGHT: f32 = 568.0;
-const COLUMN: f32 = 236.0;
-const ROW: f32 = 25.0;
-/// Правая колонка: вид и поведение.
-const RIGHT: f32 = 552.0;
-const RIGHT_W: f32 = 224.0;
-/// Мини-экран для выбора угла.
-const SCREEN: Rect = Rect { x: RIGHT, y: 122.0, w: 112.0, h: 66.0 };
-/// Горячие клавиши: полоса под колонками.
-const KEYS: f32 = 402.0;
-const KEY_W: f32 = 179.0;
-const KEY_STEP: f32 = 191.0;
-const FOOTER: f32 = 504.0;
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Control {
-    /// Показатель на подробной панели.
-    Panel(Item),
-    /// Показатель в компактной строке.
-    Line(Item),
-    Compact(bool),
-    Place(Corner),
-    Size,
-    Opacity,
-    Refresh(u32),
-    OnlyInGame,
-    /// Сочетание для действия с таким номером.
-    Key(usize),
-    Reset,
-}
-
-struct Placed {
-    control: Control,
-    area: Rect,
-}
-
-fn groups() -> [(Group, &'static str, f32, f32); 4] {
-    let below = |count: usize| 20.0 + 30.0 + ROW * count as f32 + 16.0;
-    let count = |g: Group| ITEMS.iter().filter(|i| i.group == g).count();
-    [
-        (Group::Frames, "Кадры", 24.0, 20.0),
-        (Group::Other, "Остальное", 24.0, below(count(Group::Frames))),
-        (Group::Gpu, "Видеокарта", 288.0, 20.0),
-        (Group::Cpu, "Процессор", 288.0, below(count(Group::Gpu))),
-    ]
-}
-
-/// Все элементы в порядке обхода клавишей Tab.
-fn layout() -> Vec<Placed> {
-    let mut out = Vec::new();
-    let mut put = |control, area| out.push(Placed { control, area });
-    for (group, _, x, y) in groups() {
-        for (i, info) in ITEMS.iter().filter(|i| i.group == group).enumerate() {
-            let y = y + 30.0 + ROW * i as f32;
-            // Подпись тоже нажимается: попасть в неё легче, чем в квадратик.
-            put(Control::Panel(info.item), rect(x, y, COLUMN - 48.0, ROW));
-            if info.fits_line {
-                put(Control::Line(info.item), rect(x + COLUMN - 48.0, y, 48.0, ROW));
-            }
-        }
-    }
-    put(Control::Compact(false), rect(RIGHT, 50.0, RIGHT_W / 2.0, 30.0));
-    put(Control::Compact(true), rect(RIGHT + RIGHT_W / 2.0, 50.0, RIGHT_W / 2.0, 30.0));
-    for (corner, _, _) in Corner::ALL {
-        let (w, h) = (SCREEN.w / 2.0, SCREEN.h / 2.0);
-        let (x, y) = (if corner.at_right() { w } else { 0.0 }, if corner.at_bottom() { h } else { 0.0 });
-        put(Control::Place(corner), rect(SCREEN.x + x, SCREEN.y + y, w, h));
-    }
-    put(Control::Size, rect(RIGHT, 222.0, RIGHT_W, 24.0));
-    put(Control::Opacity, rect(RIGHT, 270.0, RIGHT_W, 24.0));
-    for (i, ms) in REFRESH.into_iter().enumerate() {
-        let w = RIGHT_W / REFRESH.len() as f32;
-        put(Control::Refresh(ms), rect(RIGHT + w * i as f32, 324.0, w, 28.0));
-    }
-    put(Control::OnlyInGame, rect(RIGHT, 364.0, RIGHT_W, ROW));
-    for i in 0..ACTIONS.len() {
-        put(Control::Key(i), rect(24.0 + KEY_STEP * i as f32, KEYS + 58.0, KEY_W, 30.0));
-    }
-    put(Control::Reset, rect(RIGHT + RIGHT_W - 160.0, FOOTER + 16.0, 160.0, 32.0));
-    out
-}
-
-impl Control {
-    fn is_slider(self) -> bool {
-        matches!(self, Control::Size | Control::Opacity)
-    }
-
-    /// Нажатие мышью в точке `x` или пробелом (`x` — `None`).
-    fn press(self, s: &mut Settings, x: Option<f32>) {
-        let slide = |(min, max): (u32, u32), old: u32| match x {
-            Some(x) => {
-                let part = ((x - RIGHT - KNOB) / (RIGHT_W - 2.0 * KNOB)).clamp(0.0, 1.0);
-                let value = min as f32 + part * (max - min) as f32;
-                (value / 5.0).round() as u32 * 5
-            }
-            None => old,
-        };
-        match self {
-            Control::Panel(item) => s.panel.toggle(item),
-            Control::Line(item) => s.line.toggle(item),
-            Control::Compact(compact) => s.compact = compact,
-            Control::Place(corner) => s.corner = corner,
-            Control::Size => s.size = slide(SIZE, s.size),
-            Control::Opacity => s.opacity = slide(OPACITY, s.opacity),
-            Control::Refresh(ms) => s.refresh_ms = ms,
-            Control::OnlyInGame => s.only_in_game = !s.only_in_game,
-            Control::Key(_) => {} // ждёт нажатия, см. App::ask_key
-            Control::Reset => *s = Settings::default(),
-        }
-    }
-
-    /// Стрелки влево и вправо двигают ползунок.
-    fn nudge(self, s: &mut Settings, up: bool) {
-        let step = |v: u32, (min, max): (u32, u32)| if up { v + 5 } else { v.saturating_sub(5) }.clamp(min, max);
-        match self {
-            Control::Size => s.size = step(s.size, SIZE),
-            Control::Opacity => s.opacity = step(s.opacity, OPACITY),
-            _ => {}
-        }
-    }
-}
-
-const KNOB: f32 = 7.0;
+/// Сообщение самому себе: рассказать новость диктору, когда `App` освободится.
+const TELL: u32 = WM_APP + 1;
 
 /// Есть ли на этом компьютере такие данные.
 fn available(item: Item, hw: &Hardware) -> bool {
@@ -164,22 +44,42 @@ fn available(item: Item, hw: &Hardware) -> bool {
     }
 }
 
+/// Надпись на кнопке сброса, пока его можно отменить.
+const UNDO: &str = "Вернуть как было";
+
+/// Что с элементом делает мышь.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Touch {
+    #[default]
+    None,
+    Hover,
+    Pressed,
+}
+
 fn check(p: &Painter, x: f32, y: f32, on: bool) -> Result<()> {
     let area = rect(x, y, 16.0, 16.0);
     if !on {
         return p.outline(area, 4.0, 1.2, INK_DIM, 0.8);
     }
-    p.fill(area, 4.0, ACCENT, 1.0)?;
-    p.line(&[(x + 4.0, y + 8.4), (x + 7.0, y + 11.4), (x + 12.2, y + 5.2)], 1.8, 0xffffff)
+    p.fill(area, 4.0, ACCENT_FILL, 1.0)?;
+    p.line(&[(x + 4.0, y + 8.4), (x + 7.0, y + 11.4), (x + 12.2, y + 5.2)], 1.8, ON_ACCENT)
 }
 
-fn segment(p: &Painter, area: Rect, text: &str, on: bool) -> Result<()> {
-    button(p, area, text, on, if on { 0xffffff } else { INK })
+fn segment(p: &Painter, area: Rect, text: &str, on: bool, touch: Touch) -> Result<()> {
+    button(p, area, text, on, if on { ON_ACCENT } else { INK }, touch)
 }
 
-fn button(p: &Painter, area: Rect, text: &str, on: bool, ink: u32) -> Result<()> {
+fn button(p: &Painter, area: Rect, text: &str, on: bool, ink: u32, touch: Touch) -> Result<()> {
     let inner = rect(area.x + 1.5, area.y + 1.5, area.w - 3.0, area.h - 3.0);
-    p.fill(inner, 6.0, if on { ACCENT } else { INK }, if on { 1.0 } else { 0.1 })?;
+    let (rgb, alpha) = match (on, touch) {
+        (true, Touch::None) => (ACCENT_FILL, 1.0),
+        (true, Touch::Hover) => (ACCENT_HOVER, 1.0),
+        (true, Touch::Pressed) => (ACCENT_PRESSED, 1.0),
+        (false, Touch::None) => (INK, 0.1),
+        (false, Touch::Hover) => (INK, 0.22),
+        (false, Touch::Pressed) => (INK, 0.04),
+    };
+    p.fill(inner, 6.0, rgb, alpha)?;
     let y = area.y + area.h / 2.0 - 8.5;
     p.text(text, Font::Small, Align::Center, rect(area.x, y, area.w, 18.0), ink)
 }
@@ -189,7 +89,7 @@ fn slider(p: &Painter, area: Rect, (min, max): (u32, u32), value: u32) -> Result
     let (x, y) = (area.x + KNOB + part * (area.w - 2.0 * KNOB), area.y + area.h / 2.0);
     p.fill(rect(area.x, y - 2.0, area.w, 4.0), 2.0, ACCENT, 0.25)?;
     p.fill(rect(area.x, y - 2.0, x - area.x, 4.0), 2.0, ACCENT, 1.0)?;
-    p.fill(rect(x - KNOB, y - KNOB, 2.0 * KNOB, 2.0 * KNOB), KNOB, 0xffffff, 1.0)
+    p.fill(rect(x - KNOB, y - KNOB, 2.0 * KNOB, 2.0 * KNOB), KNOB, INK, 1.0)
 }
 
 /// Что окну нужно знать о программе, кроме самих настроек.
@@ -204,6 +104,8 @@ struct Facts {
     complaint: Option<String>,
     /// Ctrl, Alt и Shift, которые держат прямо сейчас.
     held: Hotkey,
+    /// Настройки только что сбросили, и их ещё можно вернуть.
+    undo: bool,
 }
 
 impl Facts {
@@ -216,6 +118,46 @@ impl Facts {
             asking: options.and_then(|o| o.asking),
             complaint: options.and_then(|o| o.complaint.clone()),
             held: held(0),
+            undo: options.is_some_and(|o| o.undo.is_some()),
+        }
+    }
+
+    /// Текст пояснения и нужно ли его выделить.
+    fn note(&self, note: Note, s: &Settings) -> (String, bool) {
+        match note {
+            Note::Keys => self.about_keys(s),
+            // Важнее, чем название видеокарты.
+            Note::Gpu if self.save_failed => ("Настройки не сохраняются: нет доступа к папке программы".into(), true),
+            Note::Gpu => {
+                let name = match &self.hw.gpu {
+                    Some(gpu) => &gpu.name,
+                    None if self.hw.ready() => "не найдена",
+                    None => "проверяю…",
+                };
+                (format!("Видеокарта: {name}"), false)
+            }
+            Note::Cpu => {
+                let (text, bright) = match self.hw.cpu.sensor {
+                    TempSensor::Works => ("работает", false),
+                    TempSensor::Unknown => ("проверяю…", false),
+                    TempSensor::NoDriver => ("нужен бесплатный драйвер PawnIO с сайта pawnio.eu", true),
+                    TempSensor::NoAccess => ("нужен запуск от имени администратора", true),
+                    TempSensor::Unsupported => ("эта модель пока не поддерживается", true),
+                };
+                (format!("Датчик процессора: {text}"), bright)
+            }
+        }
+    }
+
+    /// Имя элемента для диктора вместе с тем, что зрячие видят по цвету.
+    fn name(&self, control: Control, s: &Settings) -> String {
+        let name = control.name(s);
+        match control {
+            Control::Panel(item) | Control::Line(item) if !available(item, &self.hw) => format!("{name}, нет данных"),
+            Control::Key(i) if self.asking == Some(i) => format!("{name}, жду новое сочетание"),
+            Control::Key(i) if self.taken[i] => format!("{name}, занято другой программой"),
+            Control::Reset if self.undo => UNDO.into(),
+            _ => name,
         }
     }
 
@@ -234,7 +176,7 @@ impl Facts {
         }
     }
 
-    fn paint(&self, p: &Painter, s: &Settings, hover: Option<Control>, focus: Option<Control>) -> Result<()> {
+    fn paint(&self, p: &Painter, s: &Settings, touched: Option<(Control, Touch)>, focus: Option<Control>) -> Result<()> {
         let hw = &self.hw;
         p.fill(rect(0.0, 0.0, WIDTH + 2.0, HEIGHT + 2.0), 0.0, SURFACE, 1.0)?;
 
@@ -261,35 +203,44 @@ impl Facts {
 
         p.fill(rect(24.0, KEYS, WIDTH - 48.0, 1.0), 0.0, INK, 0.14)?;
         p.text("Горячие клавиши", Font::Strong, Align::Left, rect(24.0, KEYS + 12.0, 130.0, 18.0), INK)?;
-        let (about, bright) = self.about_keys(s);
-        p.text(&about, Font::Small, Align::Right, rect(160.0, KEYS + 12.0, WIDTH - 184.0, 18.0), if bright { INK } else { INK_DIM })?;
+        for note in Note::ALL {
+            let (text, bright) = self.note(note, s);
+            let align = if note == Note::Keys { Align::Right } else { Align::Left };
+            p.text(&text, Font::Small, align, note.area(), if bright { INK } else { INK_DIM })?;
+        }
 
-        for Placed { control, area } in layout() {
-            if hover == Some(control) && !control.is_slider() {
-                p.fill(area, 5.0, INK, 0.07)?;
+        for (control, area) in layout() {
+            let touch = touched.filter(|(c, _)| *c == control).map_or(Touch::None, |(_, touch)| touch);
+            if touch != Touch::None && matches!(control.state(s), State::Check(_)) {
+                p.fill(area, 5.0, INK, if touch == Touch::Hover { 0.14 } else { 0.05 })?;
             }
             match control {
                 Control::Panel(item) => {
                     check(p, area.x + COLUMN - 80.0, area.y + 4.5, s.panel.has(item))?;
                     let info = ITEMS.iter().find(|i| i.item == item).map_or("", |i| i.label);
                     let known = available(item, hw);
-                    let text = if known { info.to_string() } else { format!("{info} (нет данных)") };
+                    let text = if known { info.to_string() } else { format!("{info} —") };
                     let area = rect(area.x, area.y + 4.0, COLUMN - 88.0, 18.0);
                     p.text(&text, Font::Small, Align::Left, area, if known { INK } else { INK_DIM })?;
                 }
                 Control::Line(item) => check(p, area.x + 16.0, area.y + 4.5, s.line.has(item))?,
                 Control::Compact(compact) => {
                     let text = if compact { "Строка" } else { "Панель" };
-                    segment(p, area, text, s.compact == compact)?;
+                    segment(p, area, text, s.compact == compact, touch)?;
                 }
                 Control::Place(corner) => {
                     let on = s.corner == corner;
                     let (w, h) = (area.w - 14.0, area.h - 14.0);
-                    p.fill(rect(area.x + 7.0, area.y + 7.0, w, h), 3.0, if on { ACCENT } else { INK }, if on { 1.0 } else { 0.16 })?;
+                    p.fill(rect(area.x + 7.0, area.y + 7.0, w, h), 3.0, if on { ACCENT } else { INK }, match touch {
+                        _ if on => 1.0,
+                        Touch::None => 0.16,
+                        Touch::Hover => 0.34,
+                        Touch::Pressed => 0.08,
+                    })?;
                 }
                 Control::Size => slider(p, area, SIZE, s.size)?,
                 Control::Opacity => slider(p, area, OPACITY, s.opacity)?,
-                Control::Refresh(ms) => segment(p, area, &(1000 / ms).to_string(), s.refresh_ms == ms)?,
+                Control::Refresh(ms) => segment(p, area, &(1000 / ms).to_string(), s.refresh_ms == ms, touch)?,
                 Control::OnlyInGame => {
                     check(p, area.x, area.y + 4.5, s.only_in_game)?;
                     p.text("Показывать только в игре", Font::Small, Align::Left, rect(area.x + 26.0, area.y + 4.0, 190.0, 18.0), INK)?;
@@ -298,41 +249,87 @@ impl Facts {
                     p.text(ACTIONS[i].label, Font::Small, Align::Left, rect(area.x, area.y - 20.0, area.w, 18.0), INK)?;
                     if self.asking == Some(i) {
                         let held = self.held.to_string();
-                        button(p, area, &if held.is_empty() { "Нажмите…".into() } else { format!("{held}…") }, true, 0xffffff)?;
+                        button(p, area, &if held.is_empty() { "Нажмите…".into() } else { format!("{held}…") }, true, ON_ACCENT, touch)?;
                     } else {
                         let text = s.keys[i].map_or("не задано".into(), |key| key.to_string());
-                        button(p, area, &text, false, if s.keys[i].is_none() || self.taken[i] { INK_DIM } else { INK })?;
+                        button(p, area, &text, false, if s.keys[i].is_none() || self.taken[i] { INK_DIM } else { INK }, touch)?;
                     }
                 }
-                Control::Reset => segment(p, area, "Сбросить настройки", false)?,
+                Control::Reset => segment(p, area, if self.undo { UNDO } else { "Сбросить настройки" }, false, touch)?,
             }
             if focus == Some(control) {
                 p.outline(rect(area.x + 0.5, area.y + 0.5, area.w - 1.0, area.h - 1.0), 5.0, 1.5, INK, 1.0)?;
             }
         }
 
-        p.fill(rect(24.0, FOOTER, WIDTH - 48.0, 1.0), 0.0, INK, 0.14)?;
-        let row = |i: f32| rect(24.0, FOOTER + 12.0 + 20.0 * i, 560.0, 18.0);
-        let gpu = match &hw.gpu {
-            Some(gpu) => &gpu.name,
-            None if hw.ready() => "не найдена",
-            None => "проверяю…",
-        };
-        if self.save_failed {
-            // Важнее, чем название видеокарты.
-            p.text("Настройки не сохраняются: нет доступа к папке программы", Font::Small, Align::Left, row(0.0), INK)?;
-        } else {
-            p.text(&format!("Видеокарта: {gpu}"), Font::Small, Align::Left, row(0.0), INK_DIM)?;
+        p.fill(rect(24.0, FOOTER, WIDTH - 48.0, 1.0), 0.0, INK, 0.14)
+    }
+}
+
+fn ask<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    let mut answer = None;
+    with_app(|app| answer = app.options.is_some().then(|| f(app)));
+    answer
+}
+
+/// Открытое окно глазами диктора.
+struct ForNarrator;
+
+impl access::Page for ForNarrator {
+    fn state(&self, control: Control) -> Option<State> {
+        ask(|app| control.state(&app.settings))
+    }
+
+    fn name(&self, control: Control) -> Option<String> {
+        ask(|app| Facts::of(app).name(control, &app.settings))
+    }
+
+    fn note(&self, note: Note) -> Option<String> {
+        ask(|app| Facts::of(app).note(note, &app.settings).0)
+    }
+
+    fn focused(&self) -> Option<Control> {
+        ask(|app| app.options.as_ref().filter(|o| o.in_use()).and_then(|o| o.focus)).flatten()
+    }
+
+    fn focus(&self, control: Control) {
+        let window = ask(|app| {
+            app.focus_on(control);
+            app.options.as_ref().map(|o| o.handle)
+        });
+        if let Some(window) = window.flatten() {
+            let _ = unsafe { SetForegroundWindow(window) };
         }
-        let cpu = match hw.cpu.sensor {
-            TempSensor::Works => "Датчик процессора: работает",
-            TempSensor::Unknown => "Датчик процессора: проверяю…",
-            TempSensor::NoDriver => "Датчик процессора: нужен бесплатный драйвер PawnIO с сайта pawnio.eu",
-            TempSensor::NoAccess => "Датчик процессора: нужен запуск от имени администратора",
-            TempSensor::Unsupported => "Датчик процессора: эта модель пока не поддерживается",
-        };
-        let calm = matches!(hw.cpu.sensor, TempSensor::Works | TempSensor::Unknown);
-        p.text(cpu, Font::Small, Align::Left, row(1.0), if calm { INK_DIM } else { INK })
+    }
+
+    fn press(&self, control: Control) {
+        ask(|app| {
+            app.stop_asking();
+            app.press(control, None);
+        });
+    }
+
+    fn set_value(&self, control: Control, value: u32) {
+        ask(|app| {
+            let mut s = app.settings;
+            control.set(&mut s, value);
+            app.change(s, true);
+        });
+    }
+
+    fn to_screen(&self, window: HWND, area: Rect) -> (f64, f64, f64, f64) {
+        let scale = scale_of(window);
+        let mut corner = POINT::default();
+        let _ = unsafe { ClientToScreen(window, &mut corner) };
+        let size = |v: f32| (v * scale) as f64;
+        (corner.x as f64 + size(area.x), corner.y as f64 + size(area.y), size(area.w), size(area.h))
+    }
+
+    fn from_screen(&self, window: HWND, x: f64, y: f64) -> (f32, f32) {
+        let scale = scale_of(window);
+        let mut corner = POINT::default();
+        let _ = unsafe { ClientToScreen(window, &mut corner) };
+        ((x as f32 - corner.x as f32) / scale, (y as f32 - corner.y as f32) / scale)
     }
 }
 
@@ -350,6 +347,7 @@ impl App {
             (o.asking, o.complaint) = (Some(index), None);
         }
         self.repaint_options();
+        self.tell(News::Keys);
     }
 
     fn stop_asking(&mut self) {
@@ -381,11 +379,98 @@ impl App {
             if let Some(o) = &mut self.options {
                 o.complaint = complaint;
             }
+            self.tell(News::Keys);
             return self.repaint_options();
         }
         self.stop_asking();
-        if s != self.settings {
-            self.apply(s, true);
+        self.change(s, true);
+        self.tell(News::Changed);
+    }
+
+    /// Новые настройки из окна. После них отменить прошлый сброс уже нельзя.
+    fn change(&mut self, s: Settings, save: bool) {
+        if s == self.settings {
+            return;
+        }
+        if let Some(o) = &mut self.options {
+            o.undo = None;
+        }
+        self.apply(s, save);
+    }
+
+    /// Сбрасывает настройки, а повторное нажатие возвращает их обратно.
+    fn reset(&mut self) {
+        let Some(o) = &mut self.options else { return };
+        let next = match o.undo.take() {
+            Some(old) => old,
+            None => {
+                o.undo = Some(self.settings).filter(|s| *s != Settings::default());
+                Settings::default()
+            }
+        };
+        self.apply(next, true);
+    }
+
+    /// Нажатие на элемент мышью в точке `x`, клавишей или диктором.
+    fn press(&mut self, control: Control, x: Option<f32>) {
+        match control {
+            Control::Key(i) => self.ask_key(i),
+            Control::Reset => self.reset(),
+            _ => {
+                let mut s = self.settings;
+                control.press(&mut s, x);
+                // Ползунок пишем в файл, когда его отпустят.
+                self.change(s, !(control.is_slider() && x.is_some()));
+            }
+        }
+    }
+
+    fn focus_on(&mut self, control: Control) {
+        if let Some(o) = &mut self.options {
+            o.focus = Some(control);
+        }
+        self.repaint_options();
+        self.tell(News::Focus);
+    }
+
+    /// Клавиша в окне, когда новое сочетание не ждём.
+    fn key(&mut self, key: VIRTUAL_KEY, repeated: bool) {
+        let Some(focus) = self.options.as_ref().map(|o| o.focus) else { return };
+        let way = match key {
+            VK_LEFT => Some((-1.0, 0.0)),
+            VK_RIGHT => Some((1.0, 0.0)),
+            VK_UP => Some((0.0, -1.0)),
+            VK_DOWN => Some((0.0, 1.0)),
+            _ => None,
+        };
+        let mut s = self.settings;
+        match focus {
+            _ if key == VK_TAB => self.focus_on(tab(focus, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0, &s)),
+            Some(control) if control.slide(&mut s, key) => {
+                self.change(s, true);
+                self.tell(News::Changed);
+            }
+            Some(control) if matches!(key, VK_SPACE | VK_RETURN) && !repeated => {
+                self.press(control, None);
+                if !matches!(control, Control::Key(_)) {
+                    self.tell(News::Changed);
+                }
+            }
+            Some(control) => {
+                if let Some(way) = way {
+                    self.focus_on(control.step(way));
+                }
+            }
+            None if way.is_some() => self.focus_on(tab(None, false, &s)),
+            None => {}
+        }
+    }
+
+    fn tell(&self, news: News) {
+        if let Some(o) = &self.options {
+            unsafe {
+                let _ = PostMessageW(o.handle, TELL, WPARAM(news as usize), None);
+            }
         }
     }
 
@@ -402,12 +487,17 @@ pub struct Window {
     pub handle: HWND,
     painter: Painter,
     hover: Option<Control>,
+    /// Рамку показываем только тем, кто ходит по окну клавишами.
     focus: Option<Control>,
+    /// Элемент, на котором держат кнопку мыши.
+    pressed: Option<Control>,
     /// Ползунок, который сейчас тянут.
     drag: Option<Control>,
     /// Ждём новое сочетание для действия с этим номером.
     asking: Option<usize>,
     complaint: Option<String>,
+    /// Настройки до сброса, пока их можно вернуть.
+    undo: Option<Settings>,
     icons: [HICON; 2],
 }
 
@@ -426,24 +516,6 @@ impl Window {
     pub fn in_use(&self) -> bool {
         unsafe { GetForegroundWindow() == self.handle }
     }
-
-    /// Рамку «в фокусе» показываем только тем, кто ходит по окну клавишами.
-    fn move_focus(&mut self, back: bool) {
-        let all = layout();
-        let last = all.len() - 1;
-        let next = match self.focus.and_then(|f| all.iter().position(|c| c.control == f)) {
-            Some(0) if back => last,
-            Some(i) if back => i - 1,
-            Some(i) if i < last => i + 1,
-            None if back => last,
-            _ => 0,
-        };
-        self.focus = Some(all[next].control);
-    }
-}
-
-fn hit(x: f32, y: f32) -> Option<Control> {
-    layout().into_iter().find(|c| c.area.contains(x, y)).map(|c| c.control)
 }
 
 /// Открывает окно или поднимает уже открытое.
@@ -548,8 +620,18 @@ fn create() -> Result<()> {
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         with_app(|app| {
-            let (hover, focus, drag, asking, complaint) = (None, None, None, None, None);
-            app.options = Some(Window { handle: window, painter, hover, focus, drag, asking, complaint, icons });
+            app.options = Some(Window {
+                handle: window,
+                painter,
+                hover: None,
+                focus: None,
+                pressed: None,
+                drag: None,
+                asking: None,
+                complaint: None,
+                undo: None,
+                icons,
+            });
             app.tick();
         });
         let _ = ShowWindow(window, SW_SHOWNORMAL);
@@ -570,8 +652,9 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 let facts = Facts::of(app);
                 let settings = app.settings;
                 let Some(o) = &mut app.options else { return };
-                let (hover, focus) = (o.hover, o.focus);
-                match o.painter.draw(WIDTH, HEIGHT, scale, |p| facts.paint(p, &settings, hover, focus)) {
+                let touched = o.pressed.map(|c| (c, Touch::Pressed)).or(o.hover.map(|c| (c, Touch::Hover)));
+                let focus = o.focus;
+                match o.painter.draw(WIDTH, HEIGHT, scale, |p| facts.paint(p, &settings, touched, focus)) {
                     Ok((from, w, h)) => {
                         let _ = BitBlt(dc, 0, 0, w, h, from, 0, 0, SRCCOPY);
                     }
@@ -587,27 +670,20 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONDOWN => with_app(|app| {
             app.stop_asking();
             let (Some(control), Some(o)) = (hit(x, y), &mut app.options) else { return };
-            o.focus = None;
-            if let Control::Key(i) = control {
-                return app.ask_key(i);
-            }
-            let slider = control.is_slider();
-            if slider {
+            (o.focus, o.pressed) = (None, Some(control));
+            if control.is_slider() {
                 o.drag = Some(control);
                 SetCapture(window);
             }
-            let mut s = app.settings;
-            control.press(&mut s, Some(x));
-            app.apply(s, !slider);
+            app.press(control, Some(x));
+            app.repaint_options();
         }),
         WM_MOUSEMOVE => with_app(|app| {
             let Some(o) = &mut app.options else { return };
             if let Some(control) = o.drag {
                 let mut s = app.settings;
                 control.press(&mut s, Some(x));
-                if s != app.settings {
-                    app.apply(s, false);
-                }
+                app.change(s, false);
                 return;
             }
             let over = hit(x, y);
@@ -625,14 +701,17 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }),
         WM_MOUSELEAVE => with_app(|app| {
             if let Some(o) = &mut app.options {
-                o.hover = None;
+                (o.hover, o.pressed) = (None, None);
                 let _ = InvalidateRect(window, None, false);
             }
         }),
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             let mut dragged = false;
             with_app(|app| {
-                dragged = app.options.as_mut().is_some_and(|o| o.drag.take().is_some());
+                let Some(o) = &mut app.options else { return };
+                o.pressed = None;
+                dragged = o.drag.take().is_some();
+                app.repaint_options();
                 if dragged {
                     app.save();
                 }
@@ -665,24 +744,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 let _ = DestroyWindow(window);
                 return LRESULT(0);
             }
-            with_app(|app| {
-                let Some(o) = &mut app.options else { return };
-                let mut s = app.settings;
-                match (key, o.focus) {
-                    (VK_TAB, _) => o.move_focus(GetKeyState(VK_SHIFT.0 as i32) < 0),
-                    (VK_DOWN, _) => o.move_focus(false),
-                    (VK_UP, _) => o.move_focus(true),
-                    (VK_SPACE | VK_RETURN, Some(Control::Key(i))) if !repeated => return app.ask_key(i),
-                    (VK_SPACE | VK_RETURN, Some(control)) if !repeated => control.press(&mut s, None),
-                    (VK_LEFT, Some(control)) => control.nudge(&mut s, false),
-                    (VK_RIGHT, Some(control)) => control.nudge(&mut s, true),
-                    _ => return,
-                }
-                let _ = InvalidateRect(window, None, false);
-                if s != app.settings {
-                    app.apply(s, true);
-                }
-            });
+            with_app(|app| app.key(key, repeated));
         }
         // Иначе Windows пищит на Alt с буквой. Пробел открывает меню окна, его оставляем.
         WM_SYSCHAR if wparam.0 != 0x20 => {}
@@ -690,16 +752,29 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             with_app(|app| app.repaint_options());
             return DefWindowProcW(window, msg, wparam, lparam);
         }
+        WM_GETOBJECT => {
+            return access::answer(&ForNarrator, window, wparam, lparam).unwrap_or_else(|| DefWindowProcW(window, msg, wparam, lparam));
+        }
+        TELL => {
+            for news in [News::Focus, News::Changed, News::Keys] {
+                if news as usize == wparam.0 {
+                    access::tell(&ForNarrator, window, news);
+                }
+            }
+        }
         WM_DPICHANGED => {
             let r = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = InvalidateRect(window, None, true);
         }
-        WM_DESTROY => with_app(|app| {
-            app.stop_asking();
-            app.save();
-            app.options = None;
-        }),
+        WM_DESTROY => {
+            access::forget(window);
+            with_app(|app| {
+                app.stop_asking();
+                app.save();
+                app.options = None;
+            });
+        }
         _ => return DefWindowProcW(window, msg, wparam, lparam),
     }
     LRESULT(0)
@@ -709,7 +784,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
 mod tests {
     use super::*;
     use crate::paint::sheet::Sheet;
-    use crate::settings::Items;
+    use crate::settings::{Corner, Items};
     use crate::stats::{Cpu, Gpu};
 
     const NO_DRIVER: Cpu = Cpu {
@@ -722,54 +797,6 @@ mod tests {
         sensor: TempSensor::NoDriver,
     };
 
-    fn center(a: Rect) -> (f32, f32) {
-        (a.x + a.w / 2.0, a.y + a.h / 2.0)
-    }
-
-    #[test]
-    fn controls_fit_and_do_not_overlap() {
-        let all = layout();
-        for (i, a) in all.iter().enumerate() {
-            assert!(a.area.x >= 0.0 && a.area.x + a.area.w <= WIDTH && a.area.y + a.area.h <= HEIGHT, "{:?}", a.control);
-            let (x, y) = center(a.area);
-            assert_eq!(hit(x, y), Some(a.control));
-            for b in &all[i + 1..] {
-                let (a, b) = (a.area, b.area);
-                let apart = a.x + a.w <= b.x + 0.01 || b.x + b.w <= a.x + 0.01 || a.y + a.h <= b.y + 0.01 || b.y + b.h <= a.y + 0.01;
-                assert!(apart, "{a:?} и {b:?}");
-            }
-        }
-        assert_eq!(hit(5.0, 5.0), None);
-    }
-
-    #[test]
-    fn every_item_can_be_switched() {
-        for i in &ITEMS {
-            let mut s = Settings::default();
-            let before = s.panel.has(i.item);
-            Control::Panel(i.item).press(&mut s, None);
-            assert_eq!(s.panel.has(i.item), !before);
-            assert_eq!(s.line, Settings::default().line, "строка живёт отдельно");
-            assert_eq!(layout().iter().any(|c| c.control == Control::Line(i.item)), i.fits_line);
-        }
-    }
-
-    #[test]
-    fn sliders_reach_both_ends_and_stay_inside() {
-        let mut s = Settings::default();
-        for (x, size, opacity) in [(RIGHT - 50.0, SIZE.0, OPACITY.0), (RIGHT + RIGHT_W + 50.0, SIZE.1, OPACITY.1)] {
-            Control::Size.press(&mut s, Some(x));
-            Control::Opacity.press(&mut s, Some(x));
-            assert_eq!((s.size, s.opacity), (size, opacity));
-        }
-        Control::Size.nudge(&mut s, true);
-        assert_eq!(s.size, SIZE.1);
-        Control::Size.nudge(&mut s, false);
-        assert_eq!(s.size, SIZE.1 - 5);
-        Control::Reset.press(&mut s, None);
-        assert_eq!(s, Settings::default());
-    }
-
     #[test]
     fn window_does_not_hide_under_overlay() {
         assert_eq!(left_edge((0, 2560), 1006, Some((20, 385))), 777, "места хватает: по центру");
@@ -781,7 +808,7 @@ mod tests {
 
     #[test]
     fn preview_of_window() {
-        let facts = |hw: Hardware| Facts { hw, save_failed: false, taken: [false; 4], asking: None, complaint: None, held: Hotkey::default() };
+        let facts = |hw: Hardware| Facts { hw, save_failed: false, taken: [false; 4], asking: None, complaint: None, held: Hotkey::default(), undo: false };
         let hw = Hardware {
             cpu: Cpu { temp: Some(50.0), sensor: TempSensor::Works, core_load: Some(1.0), clock_mhz: Some(1), power_w: Some(1.0), ..Default::default() },
             mem_total: 1,
@@ -789,10 +816,10 @@ mod tests {
             ..Default::default()
         };
         let mut painter = Painter::new().unwrap();
-        let mut sheet = Sheet::new(2460, 1760);
+        let mut sheet = Sheet::new(2460, 2640);
         let other = Settings { compact: true, corner: Corner::BottomRight, size: 60, opacity: 100, only_in_game: true, refresh_ms: 1000, panel: Items::default(), ..Default::default() };
-        for (s, facts, hover, focus) in [
-            (Settings::default(), facts(hw.clone()), Some(Control::Panel(Item::Low)), None),
+        for (s, facts, touched, focus) in [
+            (Settings::default(), facts(hw.clone()), Some((Control::Panel(Item::Low), Touch::Hover)), None),
             (
                 other,
                 Facts { save_failed: true, taken: [true, false, false, false], ..facts(Hardware { cpu: NO_DRIVER, mem_total: 1, ..Default::default() }) },
@@ -810,13 +837,23 @@ mod tests {
                 Facts {
                     asking: Some(1),
                     complaint: Some("Добавьте Ctrl или Alt, иначе эта клавиша перестанет работать в других программах".into()),
-                    ..facts(hw)
+                    ..facts(hw.clone())
                 },
-                Some(Control::Key(0)),
+                Some((Control::Key(0), Touch::Hover)),
                 None,
             ),
         ] {
-            painter.draw(WIDTH, HEIGHT, 1.5, |p| facts.paint(p, &s, hover, focus)).unwrap();
+            painter.draw(WIDTH, HEIGHT, 1.5, |p| facts.paint(p, &s, touched, focus)).unwrap();
+            sheet.add(painter.pixels());
+        }
+        // После сброса с нажатой кнопкой и то же окно в высокой контрастности.
+        let undone = Facts { undo: true, ..facts(hw) };
+        for contrast in [false, true] {
+            if contrast {
+                painter.pretend_high_contrast();
+            }
+            let touched = Some((Control::Compact(true), if contrast { Touch::Hover } else { Touch::Pressed }));
+            painter.draw(WIDTH, HEIGHT, 1.5, |p| undone.paint(p, &Settings::default(), touched, Some(Control::Reset))).unwrap();
             sheet.add(painter.pixels());
         }
         sheet.save("fps-monitor-settings.bmp");

@@ -12,14 +12,24 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
 pub const SURFACE: u32 = 0x191919;
 pub const INK: u32 = 0xefefef;
 pub const INK_DIM: u32 = 0xb4b4b4;
 pub const ACCENT: u32 = 0x338ced;
+/// Фон под белым текстом: обычный синий для него слишком светлый.
+pub const ACCENT_FILL: u32 = 0x2a74cc;
+pub const ACCENT_HOVER: u32 = 0x2468b8;
+pub const ACCENT_PRESSED: u32 = 0x1d57a0;
+pub const ON_ACCENT: u32 = 0xffffff;
 pub const GOOD: u32 = 0x0aac23;
 pub const WARNING: u32 = 0xfbb315;
 pub const CRITICAL: u32 = 0xdc3c3d;
+
+/// Толщина тёмной обводки.
+const HALO: f32 = 1.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rect {
@@ -101,6 +111,46 @@ impl Drop for Canvas {
     }
 }
 
+/// Цвета, которые человек выбрал в режиме высокой контрастности Windows.
+#[derive(Clone, Copy)]
+struct Contrast {
+    surface: u32,
+    ink: u32,
+    accent: u32,
+    on_accent: u32,
+}
+
+impl Contrast {
+    /// `None` — режим выключен.
+    fn current() -> Option<Self> {
+        let size = size_of::<HIGHCONTRASTW>() as u32;
+        let mut mode = HIGHCONTRASTW { cbSize: size, ..Default::default() };
+        let asked = unsafe {
+            SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, Some(&mut mode as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+        };
+        if asked.is_err() || mode.dwFlags.0 & HCF_HIGHCONTRASTON.0 == 0 {
+            return None;
+        }
+        // Windows хранит цвета как BGR.
+        let system = |index| (unsafe { GetSysColor(index) }.swap_bytes()) >> 8;
+        Some(Contrast {
+            surface: system(COLOR_WINDOW),
+            ink: system(COLOR_WINDOWTEXT),
+            accent: system(COLOR_HIGHLIGHT),
+            on_accent: system(COLOR_HIGHLIGHTTEXT),
+        })
+    }
+
+    fn of(&self, rgb: u32) -> u32 {
+        match rgb {
+            SURFACE => self.surface,
+            ACCENT | ACCENT_FILL | ACCENT_HOVER | ACCENT_PRESSED => self.accent,
+            ON_ACCENT => self.on_accent,
+            _ => self.ink,
+        }
+    }
+}
+
 pub struct Painter {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -111,6 +161,11 @@ pub struct Painter {
     canvas: Option<Canvas>,
     /// Примерка: всё измеряем, но ничего не рисуем.
     dry: Cell<bool>,
+    /// Обводить всё тёмным: фон почти прозрачный, а сцена за ним может быть белой.
+    halo: Cell<bool>,
+    contrast: Option<Contrast>,
+    /// Откуда узнаём о высокой контрастности. Тесты подставляют своё.
+    ask_contrast: fn() -> Option<Contrast>,
 }
 
 fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -157,7 +212,7 @@ impl Painter {
                 font(24.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 font(52.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             ];
-            Ok(Painter { factory, dwrite, target, round, fonts, canvas: None, dry: Cell::new(false) })
+            Ok(Painter { factory, dwrite, target, round, fonts, canvas: None, dry: Cell::new(false), halo: Cell::new(false), contrast: None, ask_contrast: Contrast::current })
         }
     }
 
@@ -165,6 +220,7 @@ impl Painter {
     /// контекст с ней и её размер в пикселях.
     pub fn draw(&mut self, width: f32, height: f32, scale: f32, paint: impl FnOnce(&Self) -> Result<()>) -> Result<(HDC, i32, i32)> {
         let (w, h) = ((width * scale).ceil().max(1.0) as i32, (height * scale).ceil().max(1.0) as i32);
+        self.contrast = (self.ask_contrast)();
         let canvas = match self.canvas.take() {
             Some(c) if c.width == w && c.height == h => c,
             _ => Canvas::new(w, h)?,
@@ -197,7 +253,12 @@ impl Painter {
         (bytes.to_vec(), c.width, c.height)
     }
 
+    pub fn set_halo(&self, on: bool) {
+        self.halo.set(on);
+    }
+
     fn brush(&self, rgb: u32, alpha: f32) -> Result<ID2D1SolidColorBrush> {
+        let rgb = self.contrast.map_or(rgb, |c| c.of(rgb));
         unsafe { self.target.CreateSolidColorBrush(&color(rgb, alpha), None) }
     }
 
@@ -205,9 +266,22 @@ impl Painter {
         if self.dry.get() {
             return Ok(());
         }
+        // В высокой контрастности полутонов нет: бледные плашки становятся рамками.
+        if self.contrast.is_some() && alpha < 1.0 && rgb != SURFACE && r.h > 1.0 {
+            return self.outline(rect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0), radius, 1.0, rgb, 1.0);
+        }
+        let alpha = if self.contrast.is_some() { 1.0 } else { alpha };
         let shape = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
         unsafe { self.target.FillRoundedRectangle(&shape, &self.brush(rgb, alpha)?) };
         Ok(())
+    }
+
+    /// Как `fill`, но видно и без фона.
+    pub fn mark(&self, r: Rect, radius: f32, rgb: u32, alpha: f32) -> Result<()> {
+        if self.halo.get() {
+            self.fill(rect(r.x - HALO, r.y - HALO, r.w + 2.0 * HALO, r.h + 2.0 * HALO), radius + HALO, SURFACE, 1.0)?;
+        }
+        self.fill(r, radius, rgb, alpha)
     }
 
     pub fn outline(&self, r: Rect, radius: f32, thickness: f32, rgb: u32, alpha: f32) -> Result<()> {
@@ -220,7 +294,22 @@ impl Painter {
     }
 
     pub fn dot(&self, x: f32, y: f32, rgb: u32) -> Result<()> {
-        self.fill(rect(x, y, 9.0, 9.0), 4.5, rgb, 1.0)
+        self.mark(rect(x, y, 9.0, 9.0), 4.5, rgb, 1.0)
+    }
+
+    pub fn triangle(&self, x: f32, y: f32, rgb: u32) -> Result<()> {
+        let points = [(x + 4.5, y), (x + 9.5, y + 9.0), (x - 0.5, y + 9.0)];
+        if self.dry.get() {
+            return Ok(());
+        }
+        let shape = self.path(&points, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED)?;
+        unsafe {
+            if self.halo.get() {
+                self.target.DrawGeometry(&shape, &self.brush(SURFACE, 1.0)?, 2.0 * HALO, &self.round);
+            }
+            self.target.FillGeometry(&shape, &self.brush(rgb, 1.0)?, None);
+        }
+        Ok(())
     }
 
     pub fn text(&self, s: &str, font: Font, align: Align, r: Rect, rgb: u32) -> Result<()> {
@@ -235,14 +324,25 @@ impl Painter {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            self.target.DrawText(
-                &wide,
-                format,
-                &r.d2d(),
-                &self.brush(rgb, 1.0)?,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            )
+            let draw = |dx: f32, dy: f32, rgb: u32| -> Result<()> {
+                let r = rect(r.x + dx, r.y + dy, r.w, r.h);
+                self.target.DrawText(
+                    &wide,
+                    format,
+                    &r.d2d(),
+                    &self.brush(rgb, 1.0)?,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                Ok(())
+            };
+            if self.halo.get() {
+                for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+                    draw(dx * HALO, dy * HALO, SURFACE)?;
+                }
+            }
+            // Серое в тёмной обводке сливается с ней, поэтому там всё светлое.
+            draw(0.0, 0.0, if self.halo.get() && rgb == INK_DIM { INK } else { rgb })?
         };
         Ok(())
     }
@@ -262,20 +362,35 @@ impl Painter {
         if self.dry.get() || points.len() < 2 {
             return Ok(());
         }
+        let shape = self.path(points, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN)?;
+        unsafe {
+            if self.halo.get() {
+                self.target.DrawGeometry(&shape, &self.brush(SURFACE, 1.0)?, thickness + 2.0 * HALO, &self.round);
+            }
+            self.target.DrawGeometry(&shape, &self.brush(rgb, 1.0)?, thickness, &self.round);
+        }
+        Ok(())
+    }
+
+    fn path(&self, points: &[(f32, f32)], begin: D2D1_FIGURE_BEGIN, end: D2D1_FIGURE_END) -> Result<ID2D1Geometry> {
         let point = |&(x, y): &(f32, f32)| D2D_POINT_2F { x, y };
         unsafe {
             let shape = self.factory.CreatePathGeometry()?;
             let sink = shape.Open()?;
-            sink.BeginFigure(point(&points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.BeginFigure(point(&points[0]), begin);
             for p in &points[1..] {
                 sink.AddLine(point(p));
             }
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.EndFigure(end);
             sink.Close()?;
-            let shape: ID2D1Geometry = shape.cast()?;
-            self.target.DrawGeometry(&shape, &self.brush(rgb, 1.0)?, thickness, &self.round);
+            shape.cast()
         }
-        Ok(())
+    }
+
+    /// Чёрная тема высокой контрастности, какой её ставит Windows.
+    #[cfg(test)]
+    pub fn pretend_high_contrast(&mut self) {
+        self.ask_contrast = || Some(Contrast { surface: 0x000000, ink: 0xffffff, accent: 0x8ee3f0, on_accent: 0x263b50 });
     }
 }
 
