@@ -8,7 +8,7 @@ use crate::paint::{rect, Rect};
 use crate::settings::{Corner, Group, Item, Settings, ITEMS, OPACITY, REFRESH, SIZE};
 
 pub const WIDTH: f32 = 800.0;
-pub const HEIGHT: f32 = 568.0;
+pub const HEIGHT: f32 = 622.0;
 pub const COLUMN: f32 = 236.0;
 const ROW: f32 = 25.0;
 /// Правая колонка: вид и поведение.
@@ -16,11 +16,14 @@ pub const RIGHT: f32 = 552.0;
 pub const RIGHT_W: f32 = 224.0;
 /// Мини-экран для выбора угла.
 pub const SCREEN: Rect = Rect { x: RIGHT, y: 122.0, w: 112.0, h: 66.0 };
-/// Горячие клавиши: полоса под колонками.
-pub const KEYS: f32 = 402.0;
+/// Запуск и закрытие программы: полоса под колонками.
+pub const PROGRAM: f32 = 402.0;
+const CLOSE_W: f32 = 132.0;
+/// Горячие клавиши: ещё ниже.
+pub const KEYS: f32 = 456.0;
 const KEY_W: f32 = 179.0;
 const KEY_STEP: f32 = 191.0;
-pub const FOOTER: f32 = 504.0;
+pub const FOOTER: f32 = 558.0;
 /// Радиус кружка на ползунке.
 pub const KNOB: f32 = 7.0;
 
@@ -36,6 +39,9 @@ pub enum Control {
     Opacity,
     Refresh(u32),
     OnlyInGame,
+    Autostart,
+    /// Крестик закрывает программу (`true`) или прячет в трей.
+    OnClose(bool),
     /// Сочетание для действия с таким номером.
     Key(usize),
     Reset,
@@ -110,6 +116,10 @@ pub fn layout() -> Vec<(Control, Rect)> {
         put(Control::Refresh(ms), rect(RIGHT + w * i as f32, 324.0, w, 28.0));
     }
     put(Control::OnlyInGame, rect(RIGHT, 364.0, RIGHT_W, ROW));
+    put(Control::Autostart, rect(24.0, PROGRAM + 15.0, COLUMN, ROW));
+    for (i, exits) in [false, true].into_iter().enumerate() {
+        put(Control::OnClose(exits), rect(RIGHT + RIGHT_W - CLOSE_W * (2 - i) as f32, PROGRAM + 12.0, CLOSE_W, 30.0));
+    }
     for i in 0..ACTIONS.len() {
         put(Control::Key(i), rect(24.0 + KEY_STEP * i as f32, KEYS + 58.0, KEY_W, 30.0));
     }
@@ -156,8 +166,10 @@ impl Control {
             Control::Opacity => 7,
             Control::Refresh(_) => 8,
             Control::OnlyInGame => 9,
-            Control::Key(_) => 10,
-            Control::Reset => 11,
+            Control::Autostart => 10,
+            Control::OnClose(_) => 11,
+            Control::Key(_) => 12,
+            Control::Reset => 13,
         }
     }
 
@@ -189,6 +201,8 @@ impl Control {
             Control::Opacity => range(s.opacity, OPACITY),
             Control::Refresh(ms) => State::Choice(s.refresh_ms == ms),
             Control::OnlyInGame => State::Check(s.only_in_game),
+            Control::Autostart => State::Check(s.autostart),
+            Control::OnClose(exits) => State::Choice(s.close_exits == exits),
             Control::Key(_) | Control::Reset => State::Button,
         }
     }
@@ -210,6 +224,9 @@ impl Control {
             Control::Opacity => "Непрозрачность фона, проценты".into(),
             Control::Refresh(ms) => format!("Обновлений цифр в секунду: {}", 1000 / ms),
             Control::OnlyInGame => "Показывать только в игре".into(),
+            Control::Autostart => "Запускать вместе с Windows".into(),
+            Control::OnClose(false) => "Крестик в этом окне: свернуть в трей".into(),
+            Control::OnClose(true) => "Крестик в этом окне: закрыть полностью".into(),
             Control::Key(i) => {
                 let key = s.keys[i].map_or("не задано".into(), |key| key.to_string());
                 format!("Горячая клавиша, {}: {key}", ACTIONS[i].label)
@@ -237,6 +254,8 @@ impl Control {
             Control::Opacity => s.opacity = slide(OPACITY, s.opacity),
             Control::Refresh(ms) => s.refresh_ms = ms,
             Control::OnlyInGame => s.only_in_game = !s.only_in_game,
+            Control::Autostart => s.autostart = !s.autostart,
+            Control::OnClose(exits) => s.close_exits = exits,
             Control::Key(_) => {} // ждёт нажатия, см. App::ask_key
             Control::Reset => *s = Settings::default(),
         }
@@ -336,7 +355,7 @@ mod tests {
         assert_eq!(tab(focus, false, &s), stops[0], "по кругу");
         assert_eq!(tab(None, true, &s), Control::Reset);
         assert!(stops.contains(&Control::Place(Corner::BottomRight)), "встаём на выбранный угол");
-        assert!(stops.len() <= 12);
+        assert!(stops.len() <= 14);
 
         let mut seen = stops;
         let mut i = 0;

@@ -1,33 +1,33 @@
 ﻿; Установщик для Inno Setup 6. Сборка:
-;   ISCC.exe /DExe="путь\к\fps-monitor.exe" /O"куда\положить" installer.iss
+;   ISCC.exe /DExe="путь\к\FPSMonitorinQ.exe" /O"куда\положить" installer.iss
 
 #ifndef Exe
-  #define Exe "target\release\fps-monitor.exe"
+  #define Exe "target\release\FPSMonitorinQ.exe"
 #endif
-#define Version "0.4.1"
-#define AppExe "FPS Monitor.exe"
-#define Page "https://github.com/qviqliq/fps-monitor"
+#define Version "0.5.0"
+#define AppExe "FPSMonitorinQ.exe"
+#define Page "https://github.com/qviqliq/FPSMonitorinQ"
 
 [Setup]
-AppId={{7C0D5B1E-52E3-4B0C-9B1F-2F6A7E0C94D3}
-AppName=FPS Монитор
+AppId={{B3E0A9D4-6C1F-4E57-8D2A-91F40C7B5E16}
+AppName=FPSMonitorinQ
 AppVersion={#Version}
-AppVerName=FPS Монитор {#Version}
+AppVerName=FPSMonitorinQ {#Version}
 AppPublisher=qviqliq
 AppPublisherURL={#Page}
 AppUpdatesURL={#Page}/releases
 VersionInfoVersion={#Version}
-DefaultDirName={autopf}\FPS Monitor
+DefaultDirName={autopf}\FPSMonitorinQ
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0
-OutputBaseFilename=FPS-Monitor-Setup
+OutputBaseFilename=FPSMonitorinQ-Setup
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
-UninstallDisplayName=FPS Монитор
+UninstallDisplayName=FPSMonitorinQ
 WizardStyle=modern dynamic
 ; Программу закрываем сами, см. CloseMonitor.
 CloseApplications=no
@@ -42,24 +42,30 @@ Name: "autostart"; Description: "Запускать вместе с Windows (б�
 
 [InstallDelete]
 ; При обновлении могли снять галочку: старый ярлык остаться не должен.
-Type: files; Name: "{autodesktop}\FPS Монитор.lnk"
-Type: files; Name: "{autoprograms}\FPS Монитор.lnk"
+Type: files; Name: "{autodesktop}\FPSMonitorinQ.lnk"
+Type: files; Name: "{autoprograms}\FPSMonitorinQ.lnk"
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autodesktop}\FPS Монитор"; Filename: "{app}\{#AppExe}"; Tasks: desktop
-Name: "{autoprograms}\FPS Монитор"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
+Name: "{autodesktop}\FPSMonitorinQ"; Filename: "{app}\{#AppExe}"; Tasks: desktop
+Name: "{autoprograms}\FPSMonitorinQ"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "Запустить FPS Монитор"; Flags: nowait postinstall skipifsilent runascurrentuser
+Filename: "{app}\{#AppExe}"; Description: "Запустить FPSMonitorinQ"; Flags: nowait postinstall skipifsilent runascurrentuser
 Filename: "https://pawnio.eu"; Description: "Открыть сайт PawnIO: этот бесплатный драйвер нужен для температуры процессора"; Flags: shellexec nowait postinstall skipifsilent unchecked; Check: NoPawnIO
 
 [Code]
 const
   WM_CLOSE = $0010;
-  AUTOSTART = 'FPS Monitor';
+  AUTOSTART = 'FPSMonitorinQ';
+  { До версии 0.5.0 программа называлась «FPS Монитор». }
+  OLD_AUTOSTART = 'FPS Monitor';
+  OLD_KEY = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{7C0D5B1E-52E3-4B0C-9B1F-2F6A7E0C94D3}_is1';
+
+var
+  AutostartShown: Boolean;
 
 function NoPawnIO: Boolean;
 begin
@@ -87,14 +93,14 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if not CloseMonitor then
-    Result := 'FPS Монитор открыт и не закрывается сам. Закройте его через значок у часов и нажмите «Назад», затем «Установить».';
+    Result := 'FPSMonitorinQ открыт и не закрывается сам. Закройте его через значок у часов и нажмите «Назад», затем «Установить».';
 end;
 
 function InitializeUninstall: Boolean;
 begin
   Result := CloseMonitor;
   if not Result then
-    SuppressibleMsgBox('FPS Монитор открыт. Закройте его через значок у часов и повторите удаление.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('FPSMonitorinQ открыт. Закройте его через значок у часов и повторите удаление.', mbError, MB_OK, IDOK);
 end;
 
 function Schedule(Command: String): Boolean;
@@ -107,6 +113,21 @@ end;
 procedure RemoveAutostart;
 begin
   Schedule('/Delete /F /TN "' + AUTOSTART + '"');
+end;
+
+{ Автозапуск могли включить или выключить в самой программе: при обновлении
+  галочка должна показывать, как есть сейчас, а не как было при установке. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or AutostartShown then
+    Exit;
+  AutostartShown := True;
+  if ExpandConstant('{param:TASKS|}') + ExpandConstant('{param:MERGETASKS|}') <> '' then
+    Exit;
+  if Schedule('/Query /TN "' + AUTOSTART + '"') or Schedule('/Query /TN "' + OLD_AUTOSTART + '"') then
+    WizardSelectTasks('autostart')
+  else
+    WizardSelectTasks('!autostart');
 end;
 
 function Xml(Text: String): String;
@@ -146,10 +167,34 @@ begin
   Result := SaveStringsToUTF8FileWithoutBOM(Path, Lines, False) and Schedule('/Create /F /TN "' + AUTOSTART + '" /XML "' + Path + '"');
 end;
 
+{ Переезд со старого названия: забирает настройки и удаляет прежнюю версию. }
+procedure RemoveOldName;
+var
+  Folder, Uninstaller, OldSettings, Settings: String;
+  Code, Tries: Integer;
+begin
+  if not RegQueryStringValue(HKLM, OLD_KEY, 'InstallLocation', Folder) or
+    not RegQueryStringValue(HKLM, OLD_KEY, 'UninstallString', Uninstaller) then
+    Exit;
+  OldSettings := AddBackslash(Folder) + 'FPS Monitor.ini';
+  Settings := ExpandConstant('{app}\FPSMonitorinQ.ini');
+  if FileExists(OldSettings) and (FileExists(Settings) or CopyFile(OldSettings, Settings, True)) then
+    DeleteFile(OldSettings);
+  Exec(RemoveQuotes(Uninstaller), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  for Tries := 1 to 100 do
+  begin
+    if not RegKeyExists(HKLM, OLD_KEY) then
+      Break;
+    Sleep(100);
+  end;
+  RemoveDir(Folder);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  RemoveOldName;
   if not WizardIsTaskSelected('autostart') then
     RemoveAutostart
   else if not AddAutostart then
@@ -164,7 +209,7 @@ begin
     RemoveAutostart;
   if CurUninstallStep <> usPostUninstall then
     Exit;
-  Settings := ExpandConstant('{app}\FPS Monitor.ini');
+  Settings := ExpandConstant('{app}\FPSMonitorinQ.ini');
   if FileExists(Settings) and
     (SuppressibleMsgBox('Удалить и ваши настройки программы?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
   begin

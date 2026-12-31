@@ -1,9 +1,10 @@
-//! FPS Монитор: понятный оверлей поверх игр.
+//! FPSMonitorinQ: понятный оверлей поверх игр.
 
 #![windows_subsystem = "windows"]
+// Имя программы пишется так: FPSMonitorinQ.
+#![allow(non_snake_case)]
 
-mod access;
-mod controls;
+mod autostart;
 mod counters;
 mod cpu_temp;
 mod demo;
@@ -44,7 +45,7 @@ use paint::{pcwstr, wide};
 use settings::Settings;
 use stats::{FrameStats, Hardware};
 
-const NAME: PCWSTR = w!("FPS Монитор");
+const NAME: PCWSTR = w!("FPSMonitorinQ");
 const TRAY: u32 = WM_APP + 1;
 
 
@@ -136,6 +137,8 @@ struct App {
     restarted: Option<Instant>,
     /// Файл настроек не записался.
     save_failed: bool,
+    /// Windows не дала изменить автозапуск.
+    autostart_failed: bool,
     /// Действия, чьи сочетания Windows нам отдала: остальные заняты другой программой.
     hotkeys: Vec<usize>,
     icon: HICON,
@@ -163,7 +166,7 @@ fn with_app(f: impl FnOnce(&mut App)) {
 
 fn main() {
     if let Err(e) = run() {
-        message(&format!("Не удалось запустить FPS Монитор.\n\n{}", e.message()), MB_ICONERROR);
+        message(&format!("Не удалось запустить FPSMonitorinQ.\n\n{}", e.message()), MB_ICONERROR);
     }
 }
 
@@ -184,7 +187,7 @@ fn run() -> Result<()> {
     let mutex = if args.demo { Some(HANDLE::default()) } else { only_copy()? };
     let Some(mutex) = mutex else {
         message(
-            "FPS Монитор уже запущен.\n\nЕго значок возле часов, возможно, под стрелкой «^». Закрыть: правый клик по значку, «Выход».",
+            "FPSMonitorinQ уже запущен.\n\nЕго значок возле часов, возможно, под стрелкой «^». Закрыть: правый клик по значку, «Выход».",
             MB_ICONINFORMATION,
         );
         return Ok(());
@@ -256,6 +259,7 @@ fn run() -> Result<()> {
             flushed: 0,
             restarted: None,
             save_failed: false,
+            autostart_failed: false,
             hotkeys: Vec::new(),
             icon,
             // Только новый файл: с правами администратора чужой затирать нельзя.
@@ -291,6 +295,7 @@ fn run() -> Result<()> {
 /// Замок «программа запущена», он держится до выхода. `None` — его уже держит другая копия.
 fn only_copy() -> Result<Option<HANDLE>> {
     unsafe {
+        // Имя осталось от прежнего названия: по нему узнаём и старые версии.
         match CreateMutexW(None, false, w!("FpsMonitorRust")) {
             Ok(mutex) if GetLastError() == ERROR_ALREADY_EXISTS => {
                 CloseHandle(mutex)?;
@@ -416,7 +421,13 @@ fn menu(window: HWND) {
 
 impl App {
     /// Принимает новые настройки и, если просят, сразу пишет их в файл.
-    fn apply(&mut self, settings: Settings, save: bool) {
+    fn apply(&mut self, mut settings: Settings, save: bool) {
+        if settings.autostart != self.settings.autostart {
+            self.autostart_failed = autostart::set(settings.autostart).is_err();
+            if self.autostart_failed {
+                settings.autostart = self.settings.autostart;
+            }
+        }
         if settings.refresh_ms != self.settings.refresh_ms {
             unsafe { SetTimer(self.window, 1, settings.refresh_ms, None) };
         }
@@ -495,8 +506,8 @@ impl App {
             dwInfoFlags: NIIF_INFO,
             ..Default::default()
         };
-        copy(&mut data.szTip, "FPS Монитор");
-        copy(&mut data.szInfoTitle, "FPS Монитор запущен");
+        copy(&mut data.szTip, "FPSMonitorinQ");
+        copy(&mut data.szInfoTitle, "FPSMonitorinQ запущен");
         let toggle = self.hotkey(CMD_TOGGLE).map_or(String::new(), |key| format!("{key} — скрыть или показать. "));
         copy(&mut data.szInfo, &format!("{toggle}Настройки: клик по этому значку."));
         unsafe {

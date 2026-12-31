@@ -515,7 +515,7 @@ mod tests {
             overlay.render(v, 1.5, (1920, 1080)).unwrap();
             sheet.add(overlay.0.pixels());
         }
-        sheet.save("fps-monitor-overlay.bmp");
+        sheet.save("FPSMonitorinQ-overlay.bmp");
     }
 
     /// Белая сцена и самый прозрачный фон: у букв должен остаться и светлый, и тёмный цвет.

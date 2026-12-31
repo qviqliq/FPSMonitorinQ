@@ -1,5 +1,8 @@
 //! Окно настроек. Любое изменение сразу видно на оверлее, кнопки «ОК» нет.
 
+mod access;
+mod controls;
+
 use std::sync::Once;
 
 use windows::core::{w, Result, PCWSTR};
@@ -12,13 +15,14 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::access::{self, News};
-use crate::controls::*;
+use crate::autostart;
 use crate::hotkeys::{self, Hotkey, Pressed, ACTIONS};
 use crate::paint::*;
 use crate::settings::{Item, Settings, ITEMS, OPACITY, SIZE};
 use crate::stats::{Hardware, TempSensor};
 use crate::{with_app, App};
+use access::News;
+use controls::*;
 
 /// Сообщение самому себе: рассказать новость диктору, когда `App` освободится.
 const TELL: u32 = WM_APP + 1;
@@ -96,6 +100,8 @@ fn slider(p: &Painter, area: Rect, (min, max): (u32, u32), value: u32) -> Result
 struct Facts {
     hw: Hardware,
     save_failed: bool,
+    /// Windows не дала включить или выключить автозапуск.
+    autostart_failed: bool,
     /// Сочетания, которые Windows нам не отдала.
     taken: [bool; ACTIONS.len()],
     /// Для какого действия ждём новое сочетание.
@@ -114,6 +120,7 @@ impl Facts {
         Facts {
             hw: app.hardware.latest(),
             save_failed: app.save_failed,
+            autostart_failed: app.autostart_failed,
             taken: std::array::from_fn(|i| app.settings.keys[i].is_some() && app.hotkey(ACTIONS[i].command).is_none()),
             asking: options.and_then(|o| o.asking),
             complaint: options.and_then(|o| o.complaint.clone()),
@@ -128,6 +135,7 @@ impl Facts {
             Note::Keys => self.about_keys(s),
             // Важнее, чем название видеокарты.
             Note::Gpu if self.save_failed => ("Настройки не сохраняются: нет доступа к папке программы".into(), true),
+            Note::Gpu if self.autostart_failed => ("Автозапуск не изменился: нужен запуск от имени администратора".into(), true),
             Note::Gpu => {
                 let name = match &self.hw.gpu {
                     Some(gpu) => &gpu.name,
@@ -201,6 +209,8 @@ impl Facts {
         p.fill(SCREEN, 6.0, INK, 0.1)?;
         p.text(s.corner.title(), Font::Small, Align::Left, rect(RIGHT + 126.0, 146.0, 98.0, 18.0), INK)?;
 
+        p.fill(rect(24.0, PROGRAM, WIDTH - 48.0, 1.0), 0.0, INK, 0.14)?;
+        p.text("Крестик в этом окне", Font::Strong, Align::Left, rect(288.0, PROGRAM + 18.0, 200.0, 18.0), INK)?;
         p.fill(rect(24.0, KEYS, WIDTH - 48.0, 1.0), 0.0, INK, 0.14)?;
         p.text("Горячие клавиши", Font::Strong, Align::Left, rect(24.0, KEYS + 12.0, 130.0, 18.0), INK)?;
         for note in Note::ALL {
@@ -241,9 +251,17 @@ impl Facts {
                 Control::Size => slider(p, area, SIZE, s.size)?,
                 Control::Opacity => slider(p, area, OPACITY, s.opacity)?,
                 Control::Refresh(ms) => segment(p, area, &(1000 / ms).to_string(), s.refresh_ms == ms, touch)?,
-                Control::OnlyInGame => {
-                    check(p, area.x, area.y + 4.5, s.only_in_game)?;
-                    p.text("Показывать только в игре", Font::Small, Align::Left, rect(area.x + 26.0, area.y + 4.0, 190.0, 18.0), INK)?;
+                Control::OnlyInGame | Control::Autostart => {
+                    let (on, text) = match control {
+                        Control::Autostart => (s.autostart, "Запускать вместе с Windows"),
+                        _ => (s.only_in_game, "Показывать только в игре"),
+                    };
+                    check(p, area.x, area.y + 4.5, on)?;
+                    p.text(text, Font::Small, Align::Left, rect(area.x + 26.0, area.y + 4.0, 190.0, 18.0), INK)?;
+                }
+                Control::OnClose(exits) => {
+                    let text = if exits { "Закрыть полностью" } else { "Свернуть в трей" };
+                    segment(p, area, text, s.close_exits == exits, touch)?;
                 }
                 Control::Key(i) => {
                     p.text(ACTIONS[i].label, Font::Small, Align::Left, rect(area.x, area.y - 20.0, area.w, 18.0), INK)?;
@@ -533,6 +551,9 @@ pub fn open() {
         }
         return;
     }
+    // Автозапуск могли поменять установщик или Планировщик заданий.
+    let autostart = autostart::enabled();
+    with_app(|app| (app.settings.autostart, app.autostart_failed) = (autostart, false));
     if let Err(e) = create() {
         crate::message(&format!("Не удалось открыть настройки.\n\n{}", e.message()), MB_ICONERROR);
     }
@@ -602,7 +623,7 @@ fn create() -> Result<()> {
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Настройки — FPS Монитор"),
+            w!("Настройки — FPSMonitorinQ"),
             style,
             left_edge((area.left, area.right), w, overlay),
             area.top + ((area.bottom - area.top - h) / 2).max(0),
@@ -767,6 +788,14 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = InvalidateRect(window, None, true);
         }
+        WM_CLOSE => {
+            let mut program = None;
+            with_app(|app| program = Some(app.window).filter(|_| app.settings.close_exits));
+            let _ = DestroyWindow(window);
+            if let Some(program) = program {
+                let _ = PostMessageW(program, WM_CLOSE, None, None);
+            }
+        }
         WM_DESTROY => {
             access::forget(window);
             with_app(|app| {
@@ -808,7 +837,7 @@ mod tests {
 
     #[test]
     fn preview_of_window() {
-        let facts = |hw: Hardware| Facts { hw, save_failed: false, taken: [false; 4], asking: None, complaint: None, held: Hotkey::default(), undo: false };
+        let facts = |hw: Hardware| Facts { hw, save_failed: false, autostart_failed: false, taken: [false; 4], asking: None, complaint: None, held: Hotkey::default(), undo: false };
         let hw = Hardware {
             cpu: Cpu { temp: Some(50.0), sensor: TempSensor::Works, core_load: Some(1.0), clock_mhz: Some(1), power_w: Some(1.0), ..Default::default() },
             mem_total: 1,
@@ -816,8 +845,8 @@ mod tests {
             ..Default::default()
         };
         let mut painter = Painter::new().unwrap();
-        let mut sheet = Sheet::new(2460, 2640);
-        let other = Settings { compact: true, corner: Corner::BottomRight, size: 60, opacity: 100, only_in_game: true, refresh_ms: 1000, panel: Items::default(), ..Default::default() };
+        let mut sheet = Sheet::new(2460, 2900);
+        let other = Settings { compact: true, corner: Corner::BottomRight, size: 60, opacity: 100, only_in_game: true, autostart: true, close_exits: true, refresh_ms: 1000, panel: Items::default(), ..Default::default() };
         for (s, facts, touched, focus) in [
             (Settings::default(), facts(hw.clone()), Some((Control::Panel(Item::Low), Touch::Hover)), None),
             (
@@ -847,7 +876,7 @@ mod tests {
             sheet.add(painter.pixels());
         }
         // После сброса с нажатой кнопкой и то же окно в высокой контрастности.
-        let undone = Facts { undo: true, ..facts(hw) };
+        let undone = Facts { undo: true, autostart_failed: true, ..facts(hw) };
         for contrast in [false, true] {
             if contrast {
                 painter.pretend_high_contrast();
@@ -856,6 +885,6 @@ mod tests {
             painter.draw(WIDTH, HEIGHT, 1.5, |p| undone.paint(p, &Settings::default(), touched, Some(Control::Reset))).unwrap();
             sheet.add(painter.pixels());
         }
-        sheet.save("fps-monitor-settings.bmp");
+        sheet.save("FPSMonitorinQ-settings.bmp");
     }
 }

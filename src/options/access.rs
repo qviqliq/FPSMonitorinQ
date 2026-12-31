@@ -14,7 +14,7 @@ use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Accessibility::*;
 
-use crate::controls::{hit, layout, Control, Note, State};
+use super::controls::{hit, layout, Control, Note, State};
 use crate::paint::Rect;
 
 /// Что диктор узнаёт у окна. `None` — окно закрыто или занято.

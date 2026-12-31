@@ -162,6 +162,10 @@ pub struct Settings {
     pub opacity: u32,
     pub refresh_ms: u32,
     pub only_in_game: bool,
+    /// Запускать вместе с Windows. Это знает сама Windows, в наш файл не пишем.
+    pub autostart: bool,
+    /// Крестик в окне настроек закрывает программу целиком, а не прячет в трей.
+    pub close_exits: bool,
     /// Что показывать на подробной панели.
     pub panel: Items,
     /// Что показывать в компактной строке.
@@ -179,6 +183,8 @@ impl Default for Settings {
             opacity: 90,
             refresh_ms: REFRESH[0],
             only_in_game: false,
+            autostart: false,
+            close_exits: false,
             panel: Items::of(&[
                 Title, Verdict, Fps, Low, FrameTime, Graph, GpuLoad, GpuTemp, GpuMemory, CpuLoad, CpuTemp, Memory, Hint,
             ]),
@@ -231,6 +237,7 @@ impl Settings {
             match key.trim() {
                 "compact" => s.compact = value == "1",
                 "only_in_game" => s.only_in_game = value == "1",
+                "close_exits" => s.close_exits = value == "1",
                 "size" => s.size = number(value, SIZE, s.size),
                 "opacity" => s.opacity = number(value, OPACITY, s.opacity),
                 "refresh_ms" => s.refresh_ms = value.parse().ok().filter(|v| REFRESH.contains(v)).unwrap_or(s.refresh_ms),
@@ -261,6 +268,7 @@ impl Settings {
             format!("opacity={}", self.opacity),
             format!("refresh_ms={}", self.refresh_ms),
             format!("only_in_game={}", self.only_in_game as u8),
+            format!("close_exits={}", self.close_exits as u8),
             format!("show_panel={}", self.panel.to_text()),
             format!("show_line={}", self.line.to_text()),
         ];
@@ -283,6 +291,8 @@ mod tests {
             opacity: 55,
             refresh_ms: 1000,
             only_in_game: true,
+            autostart: false,
+            close_exits: true,
             panel: Items::of(&[Item::Clock, Item::CpuPower]),
             line: Items::default(),
             keys: [Hotkey::parse("Ctrl+Shift+="), None, Hotkey::parse("F9"), Hotkey::parse("Alt+Num+")],
@@ -298,9 +308,9 @@ mod tests {
 
     #[test]
     fn saves_over_old_file_and_reports_failure() {
-        let folder = std::env::temp_dir().join(format!("fps-monitor-test-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("FPSMonitorinQ-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("fps-monitor.ini");
+        let file = folder.join("FPSMonitorinQ.ini");
         for size in [150, 70] {
             let s = Settings { size, ..Default::default() };
             s.save_to(&file).unwrap();
