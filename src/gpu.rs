@@ -375,6 +375,7 @@ impl Nvml {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sensors::eventually;
 
     const A: u64 = 0x1159b;
     const B: u64 = 0x2_0000_0001;
@@ -433,11 +434,16 @@ mod tests {
         for a in &gpus.adapters {
             println!("{}: встроенная {}", a.name, a.integrated);
             let (Some(kernel), Some(device), Some(nvml)) = (&a.kernel, a.nvidia, &gpus.nvml) else { continue };
-            let mut exact = Gpu::default();
-            nvml.refine(device, &mut exact, &mut false);
-            let temp = kernel.perf_data().expect("Windows не дала температуру").Temperature as f32 / 10.0;
-            println!("Windows {temp}° {:?} МГц, NVIDIA {:?}° {:?} МГц", kernel.clock_mhz(), exact.temp, exact.clock_mhz);
-            assert!((temp - exact.temp.unwrap()).abs() <= 2.0, "температуры расходятся");
+            // Каждый путь обновляет температуру со своим шагом, а под нагрузкой она за это
+            // время меняется на градусы. Верные датчики всё равно быстро сходятся.
+            let agree = eventually(|| {
+                let mut exact = Gpu::default();
+                nvml.refine(device, &mut exact, &mut false);
+                let temp = kernel.perf_data().expect("Windows не дала температуру").Temperature as f32 / 10.0;
+                println!("Windows {temp}° {:?} МГц, NVIDIA {:?}° {:?} МГц", kernel.clock_mhz(), exact.temp, exact.clock_mhz);
+                (temp - exact.temp.unwrap()).abs() <= 2.0
+            });
+            assert!(agree, "температуры расходятся");
         }
         gpus.nvml = None;
         let Some(universal) = gpus.read(0) else { return };

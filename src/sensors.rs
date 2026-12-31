@@ -128,6 +128,19 @@ fn memory() -> (u64, u64) {
     }
 }
 
+/// Повторяет проверку, пока она не удастся. Между попытками ждёт, когда Windows сдвинет
+/// свои счётчики (до 16 мс), так что на всё уходит не больше нескольких секунд.
+#[cfg(test)]
+pub fn eventually(mut ready: impl FnMut() -> bool) -> bool {
+    (0..200).any(|_| {
+        let before = cpu_times();
+        while cpu_times() == before {
+            std::thread::yield_now();
+        }
+        ready()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,14 +163,14 @@ mod tests {
         let (used, total) = memory();
         assert!(total > 1 << 30 && used < total);
         let mut processor = Processor::new();
-        // Ждём не время, а само событие: Windows сдвинула свои счётчики загрузки.
-        while cpu_times() == processor.times {
-            std::thread::yield_now();
-        }
-        let cpu = processor.read();
-        println!("{cpu:?}");
-        assert!((0.0..=100.0).contains(&cpu.load));
-        assert!(cpu.core_load.is_some_and(|c| (0.0..=100.0).contains(&c)));
-        assert!(cpu.clock_mhz.is_some_and(|mhz| (400..8000).contains(&mhz)));
+        // За слишком короткий промежуток счётчики Windows иногда ещё ничего не насчитали.
+        let sane = eventually(|| {
+            let cpu = processor.read();
+            println!("{cpu:?}");
+            assert!((0.0..=100.0).contains(&cpu.load));
+            cpu.core_load.is_some_and(|c| (0.0..=100.0).contains(&c))
+                && cpu.clock_mhz.is_some_and(|mhz| (400..8000).contains(&mhz))
+        });
+        assert!(sane, "нет загрузки ядер или частоты");
     }
 }
