@@ -11,12 +11,15 @@ use std::sync::Arc;
 
 use windows::core::{s, w, Interface, GUID, HRESULT, PCSTR};
 use windows::Wdk::Graphics::Direct3D::*;
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::DXCore::{IDXCoreAdapter, IDXCoreAdapterFactory, IsIntegrated};
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-use crate::counters::{Counter, Query};
+use super::counters::{Counter, Query};
+use crate::paint::{pcwstr, wide};
 use crate::stats::Gpu;
 
 const NVIDIA: u32 = 0x10de;
@@ -40,6 +43,8 @@ struct Adapter {
     idle: u32,
     /// Вентилятор хоть раз крутился: тогда ноль значит «стоит», а не «неизвестно».
     fan_seen: bool,
+    /// Вентилятор крутится, а обороты нулевые: датчика оборотов у карты нет.
+    no_rpm: bool,
 }
 
 pub struct Gpus {
@@ -105,6 +110,7 @@ impl Gpus {
                 nvidia,
                 idle: 0,
                 fan_seen: false,
+                no_rpm: false,
             });
         }
     }
@@ -149,18 +155,34 @@ impl Gpus {
         };
         adapter.idle = if gpu.load == Some(0.0) { adapter.idle.saturating_add(1) } else { 0 };
         if let (Some(nvml), Some(device)) = (nvml, adapter.nvidia) {
-            // Если карта не умеет мерить мощность, эти проценты выдуманы: RTX 4060
-            // «тратит» 46% даже в простое.
+            // Если карта не умеет мерить мощность, эти проценты выдуманы: простаивающая
+            // карта «тратит» почти половину.
             gpu.power_share = None;
             if adapter.idle < LET_SLEEP {
                 nvml.refine(device, &mut gpu, &mut adapter.fan_seen);
             }
         }
-        adapter.fan_seen |= gpu.fan_rpm.is_some_and(|rpm| rpm > 0);
-        if !adapter.fan_seen {
+        adapter.settle_fan(&mut gpu);
+        Some(gpu)
+    }
+}
+
+impl Adapter {
+    /// Оставляет обороты или проценты вентилятора, смотря чему можно верить.
+    fn settle_fan(&mut self, gpu: &mut Gpu) {
+        let turning = gpu.fan_rpm.is_some_and(|rpm| rpm > 0);
+        self.fan_seen |= turning;
+        if turning {
+            self.no_rpm = false;
+        } else if gpu.fan_share.is_some_and(|percent| percent > 0) {
+            self.no_rpm = true;
+        }
+        if self.no_rpm || !self.fan_seen {
             gpu.fan_rpm = None;
         }
-        Some(gpu)
+        if !self.no_rpm {
+            gpu.fan_share = None;
+        }
     }
 }
 
@@ -314,7 +336,8 @@ struct Utilization {
     memory: u32,
 }
 
-/// Библиотека, которая ставится вместе с драйвером NVIDIA. Каждой функции может не быть.
+/// Библиотека, которая ставится вместе с драйвером NVIDIA. Каждой функции может не быть:
+/// старым видеокартам достаётся старый драйвер, тогда эти цифры берём у Windows.
 struct Nvml {
     by_address: unsafe extern "C" fn(PCSTR, *mut Device) -> i32,
     utilization: Option<unsafe extern "C" fn(Device, *mut Utilization) -> i32>,
@@ -327,20 +350,34 @@ struct Nvml {
 impl Nvml {
     fn load() -> Option<Self> {
         unsafe {
-            let lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let lib = Self::library()?;
             let find = |name: PCSTR| GetProcAddress(lib, name);
-            let init: unsafe extern "C" fn() -> i32 = transmute(find(s!("nvmlInit_v2"))?);
+            let init: unsafe extern "C" fn() -> i32 = transmute(find(s!("nvmlInit_v2")).or_else(|| find(s!("nvmlInit")))?);
             if init() != 0 {
                 return None;
             }
             Some(Nvml {
-                by_address: transmute(find(s!("nvmlDeviceGetHandleByPciBusId_v2"))?),
+                by_address: transmute(find(s!("nvmlDeviceGetHandleByPciBusId_v2")).or_else(|| find(s!("nvmlDeviceGetHandleByPciBusId")))?),
                 utilization: transmute(find(s!("nvmlDeviceGetUtilizationRates"))),
                 temperature: transmute(find(s!("nvmlDeviceGetTemperature"))),
                 clock: transmute(find(s!("nvmlDeviceGetClockInfo"))),
                 power: transmute(find(s!("nvmlDeviceGetPowerUsage"))),
                 fan: transmute(find(s!("nvmlDeviceGetFanSpeed"))),
             })
+        }
+    }
+
+    fn library() -> Option<HMODULE> {
+        unsafe {
+            if let Ok(lib) = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+                return Some(lib);
+            }
+            // Драйверы до 2019 года кладут её к себе.
+            let folder = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+            let path = folder.to_string();
+            CoTaskMemFree(Some(folder.0 as *const c_void));
+            let path = wide(&format!(r"{}\NVIDIA Corporation\NVSMI\nvml.dll", path.ok()?));
+            LoadLibraryExW(pcwstr(&path), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32).ok()
         }
     }
 
@@ -368,7 +405,8 @@ impl Nvml {
         gpu.clock_mhz = by_kind(self.clock).or(gpu.clock_mhz);
         gpu.power_w = number(self.power).map(|milliwatts| milliwatts as f32 / 1000.0);
         // Ответ есть, значит вентилятор есть, даже если он сейчас стоит.
-        *fan_seen |= number(self.fan).is_some();
+        gpu.fan_share = number(self.fan);
+        *fan_seen |= gpu.fan_share.is_some();
     }
 }
 
@@ -424,6 +462,33 @@ mod tests {
         assert_eq!(Usage::default().choose(&adapters, None), Some(A), "сначала самая мощная");
         assert_eq!(Usage::default().choose(&adapters, Some(777)), Some(A), "старой видеокарты больше нет");
         assert_eq!(game_on(777, 60.0).choose(&[], None), None);
+    }
+
+    #[test]
+    fn fan_without_a_speed_sensor_is_shown_in_percent() {
+        let mut a = Adapter {
+            luid: A,
+            name: "".into(),
+            dedicated: 0,
+            shared: 0,
+            integrated: false,
+            kernel: None,
+            nvidia: None,
+            idle: 0,
+            fan_seen: false,
+            no_rpm: false,
+        };
+        let mut settle = |rpm, percent, answered| {
+            let mut gpu = Gpu { fan_rpm: rpm, fan_share: percent, ..Default::default() };
+            a.fan_seen |= answered;
+            a.settle_fan(&mut gpu);
+            (gpu.fan_rpm, gpu.fan_share)
+        };
+        assert_eq!(settle(Some(0), None, false), (None, None), "у ноутбука вентилятора карты не видно");
+        assert_eq!(settle(Some(0), Some(0), true), (Some(0), None), "стоит");
+        assert_eq!(settle(Some(0), Some(35), true), (None, Some(35)), "крутится, а оборотов нет");
+        assert_eq!(settle(Some(0), None, true), (None, None), "карта спит: ноль был бы неправдой");
+        assert_eq!(settle(Some(1400), Some(35), true), (Some(1400), None));
     }
 
     /// Два независимых пути к одной видеокарте должны сойтись.

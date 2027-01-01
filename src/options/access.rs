@@ -43,6 +43,8 @@ pub enum News {
     Changed,
     /// Новая строка о горячих клавишах: что нажать или почему нельзя.
     Keys,
+    /// С обновлением что-то произошло.
+    Updates,
 }
 
 /// Ответ на WM_GETOBJECT. `None` — спрашивают не нас, пусть отвечает Windows.
@@ -67,7 +69,8 @@ pub fn tell(page: PageRef, window: HWND, news: News) {
     let _ = match news {
         News::Focus => focused(page, window).and_then(|e| unsafe { UiaRaiseAutomationEvent(&simple(e)?, UIA_AutomationFocusChangedEventId) }),
         News::Changed => focused(page, window).and_then(changed),
-        News::Keys => read_keys(page, window),
+        News::Keys => read_note(page, window, Note::Keys),
+        News::Updates => read_note(page, window, Note::Updates),
     };
 }
 
@@ -89,8 +92,8 @@ fn changed(element: Element) -> Result<()> {
     }
 }
 
-fn read_keys(page: PageRef, window: HWND) -> Result<()> {
-    let text = page.note(Note::Keys).ok_or_else(gone)?;
+fn read_note(page: PageRef, window: HWND, note: Note) -> Result<()> {
+    let text = page.note(note).ok_or_else(gone)?;
     let root: IRawElementProviderSimple = Root { page, window }.into();
     unsafe {
         UiaRaiseNotificationEvent(
@@ -98,7 +101,7 @@ fn read_keys(page: PageRef, window: HWND) -> Result<()> {
             NotificationKind_Other,
             NotificationProcessing_ImportantMostRecent,
             &BSTR::from(text),
-            &BSTR::from("keys"),
+            &BSTR::from(if note == Note::Keys { "keys" } else { "updates" }),
         )
     }
 }

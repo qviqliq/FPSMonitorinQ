@@ -20,6 +20,7 @@ use crate::hotkeys::{self, Hotkey, Pressed, ACTIONS};
 use crate::paint::*;
 use crate::settings::{Item, Settings, ITEMS, OPACITY, SIZE};
 use crate::stats::{Hardware, TempSensor};
+use crate::updates;
 use crate::{with_app, App};
 use access::News;
 use controls::*;
@@ -39,7 +40,7 @@ fn available(item: Item, hw: &Hardware) -> bool {
         Item::GpuTemp => gpu.is_some_and(|g| g.temp.is_some()),
         Item::GpuClock => gpu.is_some_and(|g| g.clock_mhz.is_some()),
         Item::GpuPower => gpu.is_some_and(|g| g.power_w.or(g.power_share).is_some()),
-        Item::GpuFan => gpu.is_some_and(|g| g.fan_rpm.is_some()),
+        Item::GpuFan => gpu.is_some_and(|g| g.fan_rpm.or(g.fan_share).is_some()),
         Item::CpuTemp => hw.cpu.temp.is_some(),
         Item::CpuPower => hw.cpu.power_w.is_some(),
         Item::CpuClock => hw.cpu.clock_mhz.is_some(),
@@ -99,6 +100,7 @@ fn slider(p: &Painter, area: Rect, (min, max): (u32, u32), value: u32) -> Result
 /// Что окну нужно знать о программе, кроме самих настроек.
 struct Facts {
     hw: Hardware,
+    updates: updates::State,
     save_failed: bool,
     /// Windows не дала включить или выключить автозапуск.
     autostart_failed: bool,
@@ -119,6 +121,7 @@ impl Facts {
         let options = app.options.as_ref();
         Facts {
             hw: app.hardware.latest(),
+            updates: app.updates.state(),
             save_failed: app.save_failed,
             autostart_failed: app.autostart_failed,
             taken: std::array::from_fn(|i| app.settings.keys[i].is_some() && app.hotkey(ACTIONS[i].command).is_none()),
@@ -132,6 +135,7 @@ impl Facts {
     /// Текст пояснения и нужно ли его выделить.
     fn note(&self, note: Note, s: &Settings) -> (String, bool) {
         match note {
+            Note::Updates => self.updates.note(),
             Note::Keys => self.about_keys(s),
             // Важнее, чем название видеокарты.
             Note::Gpu if self.save_failed => ("Настройки не сохраняются: нет доступа к папке программы".into(), true),
@@ -164,6 +168,7 @@ impl Facts {
             Control::Panel(item) | Control::Line(item) if !available(item, &self.hw) => format!("{name}, нет данных"),
             Control::Key(i) if self.asking == Some(i) => format!("{name}, жду новое сочетание"),
             Control::Key(i) if self.taken[i] => format!("{name}, занято другой программой"),
+            Control::Update => format!("{name}: {}", self.updates.action()),
             Control::Reset if self.undo => UNDO.into(),
             _ => name,
         }
@@ -251,9 +256,10 @@ impl Facts {
                 Control::Size => slider(p, area, SIZE, s.size)?,
                 Control::Opacity => slider(p, area, OPACITY, s.opacity)?,
                 Control::Refresh(ms) => segment(p, area, &(1000 / ms).to_string(), s.refresh_ms == ms, touch)?,
-                Control::OnlyInGame | Control::Autostart => {
+                Control::OnlyInGame | Control::Autostart | Control::CheckUpdates => {
                     let (on, text) = match control {
                         Control::Autostart => (s.autostart, "Запускать вместе с Windows"),
+                        Control::CheckUpdates => (s.check_updates, "Проверять обновления"),
                         _ => (s.only_in_game, "Показывать только в игре"),
                     };
                     check(p, area.x, area.y + 4.5, on)?;
@@ -263,6 +269,8 @@ impl Facts {
                     let text = if exits { "Закрыть полностью" } else { "Свернуть в трей" };
                     segment(p, area, text, s.close_exits == exits, touch)?;
                 }
+                // Яркая, только когда есть что ставить.
+                Control::Update => segment(p, area, &self.updates.action(), matches!(self.updates, updates::State::Available(_)), touch)?,
                 Control::Key(i) => {
                     p.text(ACTIONS[i].label, Font::Small, Align::Left, rect(area.x, area.y - 20.0, area.w, 18.0), INK)?;
                     if self.asking == Some(i) {
@@ -433,6 +441,10 @@ impl App {
     fn press(&mut self, control: Control, x: Option<f32>) {
         match control {
             Control::Key(i) => self.ask_key(i),
+            Control::Update => {
+                self.updates.press();
+                self.refresh_options();
+            }
             Control::Reset => self.reset(),
             _ => {
                 let mut s = self.settings;
@@ -492,6 +504,17 @@ impl App {
         }
     }
 
+    /// Показывает в окне свежие данные.
+    pub fn refresh_options(&mut self) {
+        let (note, _) = self.updates.state().note();
+        let Some(o) = &mut self.options else { return };
+        if o.update_note != note {
+            o.update_note = note;
+            self.tell(News::Updates);
+        }
+        self.repaint_options();
+    }
+
     fn repaint_options(&self) {
         if let Some(o) = &self.options {
             unsafe {
@@ -516,6 +539,8 @@ pub struct Window {
     complaint: Option<String>,
     /// Настройки до сброса, пока их можно вернуть.
     undo: Option<Settings>,
+    /// Последнее, что сказали об обновлении.
+    update_note: String,
     icons: [HICON; 2],
 }
 
@@ -651,6 +676,7 @@ fn create() -> Result<()> {
                 asking: None,
                 complaint: None,
                 undo: None,
+                update_note: app.updates.state().note().0,
                 icons,
             });
             app.tick();
@@ -777,7 +803,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             return access::answer(&ForNarrator, window, wparam, lparam).unwrap_or_else(|| DefWindowProcW(window, msg, wparam, lparam));
         }
         TELL => {
-            for news in [News::Focus, News::Changed, News::Keys] {
+            for news in [News::Focus, News::Changed, News::Keys, News::Updates] {
                 if news as usize == wparam.0 {
                     access::tell(&ForNarrator, window, news);
                 }
@@ -837,27 +863,27 @@ mod tests {
 
     #[test]
     fn preview_of_window() {
-        let facts = |hw: Hardware| Facts { hw, save_failed: false, autostart_failed: false, taken: [false; 4], asking: None, complaint: None, held: Hotkey::default(), undo: false };
+        let facts = |hw: Hardware| Facts { hw, updates: updates::State::Idle, save_failed: false, autostart_failed: false, taken: [false; 4], asking: None, complaint: None, held: Hotkey::default(), undo: false };
         let hw = Hardware {
             cpu: Cpu { temp: Some(50.0), sensor: TempSensor::Works, core_load: Some(1.0), clock_mhz: Some(1), power_w: Some(1.0), ..Default::default() },
             mem_total: 1,
-            gpu: Some(Gpu { name: "NVIDIA GeForce RTX 4060".into(), load: Some(1.0), mem_used: Some(1), temp: Some(1.0), clock_mhz: Some(1), power_w: Some(1.0), fan_rpm: Some(1), ..Default::default() }),
+            gpu: Some(Gpu { name: "NVIDIA GeForce".into(), load: Some(1.0), mem_used: Some(1), temp: Some(1.0), clock_mhz: Some(1), power_w: Some(1.0), fan_rpm: Some(1), ..Default::default() }),
             ..Default::default()
         };
         let mut painter = Painter::new().unwrap();
-        let mut sheet = Sheet::new(2460, 2900);
+        let mut sheet = Sheet::new(2460, 3060);
         let other = Settings { compact: true, corner: Corner::BottomRight, size: 60, opacity: 100, only_in_game: true, autostart: true, close_exits: true, refresh_ms: 1000, panel: Items::default(), ..Default::default() };
         for (s, facts, touched, focus) in [
             (Settings::default(), facts(hw.clone()), Some((Control::Panel(Item::Low), Touch::Hover)), None),
             (
                 other,
-                Facts { save_failed: true, taken: [true, false, false, false], ..facts(Hardware { cpu: NO_DRIVER, mem_total: 1, ..Default::default() }) },
+                Facts { updates: updates::State::Failed("Файл скачался с ошибкой, попробуйте ещё раз"), save_failed: true, taken: [true, false, false, false], ..facts(Hardware { cpu: NO_DRIVER, mem_total: 1, ..Default::default() }) },
                 None,
                 Some(Control::Size),
             ),
             (
                 Settings { keys: [Hotkey::parse("Ctrl+Alt+Shift+ScrollLock"), Hotkey::parse("F9"), None, None], ..Default::default() },
-                Facts { asking: Some(3), held: Hotkey { ctrl: true, alt: true, ..Default::default() }, ..facts(hw.clone()) },
+                Facts { updates: updates::State::Downloading(45), asking: Some(3), held: Hotkey { ctrl: true, alt: true, ..Default::default() }, ..facts(hw.clone()) },
                 None,
                 None,
             ),
@@ -876,7 +902,7 @@ mod tests {
             sheet.add(painter.pixels());
         }
         // После сброса с нажатой кнопкой и то же окно в высокой контрастности.
-        let undone = Facts { undo: true, autostart_failed: true, ..facts(hw) };
+        let undone = Facts { updates: updates::State::Installing, undo: true, autostart_failed: true, ..facts(hw) };
         for contrast in [false, true] {
             if contrast {
                 painter.pretend_high_contrast();

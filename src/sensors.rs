@@ -1,6 +1,10 @@
 //! Опрос железа. Идёт раз в секунду в своём потоке, чтобы медленный ответ драйвера
 //! не подвешивал оверлей.
 
+mod counters;
+mod cpu_temp;
+mod gpu;
+
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,9 +15,9 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
-use crate::counters::{Counter, Query};
-use crate::cpu_temp::Thermometer;
-use crate::gpu::Gpus;
+use counters::{Counter, Query};
+use cpu_temp::Thermometer;
+use gpu::Gpus;
 use crate::stats::{Cpu, Hardware};
 
 #[derive(Default)]

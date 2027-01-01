@@ -216,6 +216,8 @@ pub struct Gpu {
     /// Потребление в процентах от предела: его Windows знает и без ватт.
     pub power_share: Option<f32>,
     pub fan_rpm: Option<u32>,
+    /// Вентилятор в процентах, если оборотов карта не сообщает.
+    pub fan_share: Option<u32>,
     pub mem_used: Option<u64>,
     pub mem_total: u64,
     /// Встроенная в процессор: своей видеопамяти нет, берёт общую.

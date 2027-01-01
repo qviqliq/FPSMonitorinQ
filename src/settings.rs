@@ -166,6 +166,8 @@ pub struct Settings {
     pub autostart: bool,
     /// Крестик в окне настроек закрывает программу целиком, а не прячет в трей.
     pub close_exits: bool,
+    /// Раз в день смотреть, не вышла ли новая версия.
+    pub check_updates: bool,
     /// Что показывать на подробной панели.
     pub panel: Items,
     /// Что показывать в компактной строке.
@@ -185,6 +187,7 @@ impl Default for Settings {
             only_in_game: false,
             autostart: false,
             close_exits: false,
+            check_updates: true,
             panel: Items::of(&[
                 Title, Verdict, Fps, Low, FrameTime, Graph, GpuLoad, GpuTemp, GpuMemory, CpuLoad, CpuTemp, Memory, Hint,
             ]),
@@ -238,6 +241,7 @@ impl Settings {
                 "compact" => s.compact = value == "1",
                 "only_in_game" => s.only_in_game = value == "1",
                 "close_exits" => s.close_exits = value == "1",
+                "check_updates" => s.check_updates = value == "1",
                 "size" => s.size = number(value, SIZE, s.size),
                 "opacity" => s.opacity = number(value, OPACITY, s.opacity),
                 "refresh_ms" => s.refresh_ms = value.parse().ok().filter(|v| REFRESH.contains(v)).unwrap_or(s.refresh_ms),
@@ -269,6 +273,7 @@ impl Settings {
             format!("refresh_ms={}", self.refresh_ms),
             format!("only_in_game={}", self.only_in_game as u8),
             format!("close_exits={}", self.close_exits as u8),
+            format!("check_updates={}", self.check_updates as u8),
             format!("show_panel={}", self.panel.to_text()),
             format!("show_line={}", self.line.to_text()),
         ];
@@ -293,6 +298,7 @@ mod tests {
             only_in_game: true,
             autostart: false,
             close_exits: true,
+            check_updates: false,
             panel: Items::of(&[Item::Clock, Item::CpuPower]),
             line: Items::default(),
             keys: [Hotkey::parse("Ctrl+Shift+="), None, Hotkey::parse("F9"), Hotkey::parse("Alt+Num+")],

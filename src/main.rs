@@ -5,11 +5,8 @@
 #![allow(non_snake_case)]
 
 mod autostart;
-mod counters;
-mod cpu_temp;
 mod demo;
 mod etw;
-mod gpu;
 mod hotkeys;
 mod options;
 mod overlay;
@@ -17,6 +14,7 @@ mod paint;
 mod sensors;
 mod settings;
 mod stats;
+mod updates;
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -44,6 +42,7 @@ use overlay::{Overlay, View};
 use paint::{pcwstr, wide};
 use settings::Settings;
 use stats::{FrameStats, Hardware};
+use updates::{Updates, Version};
 
 const NAME: PCWSTR = w!("FPSMonitorinQ");
 const TRAY: u32 = WM_APP + 1;
@@ -139,6 +138,7 @@ struct App {
     save_failed: bool,
     /// Windows не дала изменить автозапуск.
     autostart_failed: bool,
+    updates: Updates,
     /// Действия, чьи сочетания Windows нам отдала: остальные заняты другой программой.
     hotkeys: Vec<usize>,
     icon: HICON,
@@ -260,6 +260,7 @@ fn run() -> Result<()> {
             restarted: None,
             save_failed: false,
             autostart_failed: false,
+            updates: Updates::new(),
             hotkeys: Vec::new(),
             icon,
             // Только новый файл: с правами администратора чужой затирать нельзя.
@@ -269,7 +270,7 @@ fn run() -> Result<()> {
             exit_after: args.exit_after.map(Duration::from_secs),
         };
         app.register_hotkeys();
-        app.tray(NIM_ADD, true);
+        app.tray(NIM_ADD, Some(app.greeting()));
         SetTimer(window, 1, app.settings.refresh_ms, None);
         // Обычный Проводник должен достучаться до нас, даже если мы запущены от администратора.
         let _ = ChangeWindowMessageFilterEx(window, taskbar_created(), MSGFLT_ALLOW, None);
@@ -286,7 +287,7 @@ fn run() -> Result<()> {
         }
         // Drop сессии останавливает захват кадров в Windows.
         if let Some(app) = APP.with(|cell| cell.borrow_mut().take()) {
-            app.tray(NIM_DELETE, false);
+            app.tray(NIM_DELETE, None);
         }
     }
     Ok(())
@@ -340,13 +341,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         WM_TIMER => with_app(App::tick),
         WM_HOTKEY => command(window, wparam.0),
         TRAY => match lparam.0 as u32 {
-            WM_LBUTTONUP => options::open(),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => options::open(),
             WM_RBUTTONUP => menu(window),
             _ => {}
         },
         WM_DESTROY => PostQuitMessage(0),
         // Проводник перезапустился и забыл все значки: без этого программой не управлять.
-        _ if msg == taskbar_created() => with_app(|app| app.tray(NIM_ADD, false)),
+        _ if msg == taskbar_created() => with_app(|app| app.tray(NIM_ADD, None)),
         _ => return DefWindowProcW(window, msg, wparam, lparam),
     }
     LRESULT(0)
@@ -495,21 +496,34 @@ impl App {
         None
     }
 
-    fn tray(&self, action: NOTIFY_ICON_MESSAGE, greet: bool) {
+    fn greeting(&self) -> (String, String) {
+        let toggle = self.hotkey(CMD_TOGGLE).map_or(String::new(), |key| format!("{key} — скрыть или показать. "));
+        ("FPSMonitorinQ запущен".into(), format!("{toggle}Настройки: клик по этому значку."))
+    }
+
+    fn announce(&self, version: Version) {
+        let title = format!("Вышла версия {version}");
+        self.tray(NIM_MODIFY, Some((title, "Нажмите, чтобы открыть настройки: там её можно поставить.".into())));
+    }
+
+    /// Значок у часов и, если есть что сказать, уведомление: заголовок и текст.
+    fn tray(&self, action: NOTIFY_ICON_MESSAGE, news: Option<(String, String)>) {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.window,
             uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | if greet { NIF_INFO } else { NOTIFY_ICON_DATA_FLAGS(0) },
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY,
             hIcon: self.icon,
             dwInfoFlags: NIIF_INFO,
             ..Default::default()
         };
         copy(&mut data.szTip, "FPSMonitorinQ");
-        copy(&mut data.szInfoTitle, "FPSMonitorinQ запущен");
-        let toggle = self.hotkey(CMD_TOGGLE).map_or(String::new(), |key| format!("{key} — скрыть или показать. "));
-        copy(&mut data.szInfo, &format!("{toggle}Настройки: клик по этому значку."));
+        if let Some((title, text)) = news {
+            data.uFlags |= NIF_INFO;
+            copy(&mut data.szInfoTitle, &title);
+            copy(&mut data.szInfo, &text);
+        }
         unsafe {
             let _ = Shell_NotifyIconW(action, &data);
         }
@@ -560,6 +574,9 @@ impl App {
             }
         }
         self.keep_session();
+        if let Some(version) = self.updates.tick(self.settings.check_updates) {
+            self.announce(version);
+        }
         let now = etw::now();
         if let Some(mut target) = foreground() {
             // Свёрнутая игра рисует реже, и после возвращения это не должно считаться просадкой.
@@ -641,11 +658,7 @@ impl App {
                 let _ = writeln!(log, "# ошибка рисования: {e}");
             }
         }
-        if let Some(options) = &self.options {
-            unsafe {
-                let _ = InvalidateRect(options.handle, None, false);
-            }
-        }
+        self.refresh_options();
         // Просим Windows отдать накопленное к следующему тику.
         if let Source::Live(session) = &self.source {
             self.flushed = etw::now();

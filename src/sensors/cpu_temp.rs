@@ -19,8 +19,8 @@ use windows::Win32::System::Threading::*;
 use crate::paint::pcwstr;
 use crate::stats::{Cpu, TempSensor};
 
-const AMD_MODULE: &[u8] = include_bytes!("../modules/AMDFamily17.bin");
-const INTEL_MODULE: &[u8] = include_bytes!("../modules/IntelMSR.bin");
+const AMD_MODULE: &[u8] = include_bytes!("../../modules/AMDFamily17.bin");
+const INTEL_MODULE: &[u8] = include_bytes!("../../modules/IntelMSR.bin");
 
 const AMD_TEMPERATURE: u64 = 0x0005_9800;
 const AMD_POWER_UNIT: u64 = 0xc001_0299;

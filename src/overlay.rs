@@ -77,7 +77,9 @@ impl View {
             self.on(Item::GpuPower, gpu.power_w)
                 .map(|v| format!("{v:.0} Вт"))
                 .or(self.on(Item::GpuPower, gpu.power_share).map(|v| format!("мощность {v:.0}%"))),
-            self.on(Item::GpuFan, gpu.fan_rpm).map(|v| format!("{v} об/мин")),
+            self.on(Item::GpuFan, gpu.fan_rpm)
+                .map(|v| format!("{v} об/мин"))
+                .or(self.on(Item::GpuFan, gpu.fan_share).map(|v| format!("вентилятор {v}%"))),
         ]
         .into_iter()
         .flatten()
@@ -411,13 +413,14 @@ mod tests {
             mem_used: 14 * GB,
             mem_total: 32 * GB,
             gpu: Some(Gpu {
-                name: "NVIDIA GeForce RTX 4060".into(),
+                name: "NVIDIA GeForce".into(),
                 load: Some(97.0),
                 temp: Some(64.0),
                 clock_mhz: Some(2715),
                 power_w: Some(114.7),
                 power_share: Some(99.6),
                 fan_rpm: Some(1430),
+                fan_share: None,
                 mem_used: Some(51 * GB / 10),
                 mem_total: 8 * GB,
                 integrated: false,

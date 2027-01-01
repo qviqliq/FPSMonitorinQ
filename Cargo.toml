@@ -1,6 +1,6 @@
 [package]
 name = "fpsmonitorinq"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Clear, easy-to-read FPS and hardware overlay for Windows games"
 
@@ -26,7 +26,9 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Etw",

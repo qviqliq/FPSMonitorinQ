@@ -4,7 +4,7 @@
 #ifndef Exe
   #define Exe "target\release\FPSMonitorinQ.exe"
 #endif
-#define Version "0.5.0"
+#define Version "0.6.0"
 #define AppExe "FPSMonitorinQ.exe"
 #define Page "https://github.com/qviqliq/FPSMonitorinQ"
 
@@ -52,7 +52,13 @@ Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 Name: "{autodesktop}\FPSMonitorinQ"; Filename: "{app}\{#AppExe}"; Tasks: desktop
 Name: "{autoprograms}\FPSMonitorinQ"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
 
+[UninstallDelete]
+; Установщик, который программа скачала, чтобы обновиться.
+Type: files; Name: "{app}\FPSMonitorinQ-Update.exe"
+
 [Run]
+; Обновление попросили из самой программы: открываем её снова.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: FromProgram
 Filename: "{app}\{#AppExe}"; Description: "Запустить FPSMonitorinQ"; Flags: nowait postinstall skipifsilent runascurrentuser
 Filename: "https://pawnio.eu"; Description: "Открыть сайт PawnIO: этот бесплатный драйвер нужен для температуры процессора"; Flags: shellexec nowait postinstall skipifsilent unchecked; Check: NoPawnIO
 
@@ -66,6 +72,11 @@ const
 
 var
   AutostartShown: Boolean;
+
+function FromProgram: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
 
 function NoPawnIO: Boolean;
 begin
